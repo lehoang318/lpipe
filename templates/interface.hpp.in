@@ -1,0 +1,22 @@
+#pragma once
+#include <cstdint>
+#include <cstddef>
+#include "lpipe/common.hpp"
+#include "lpipe/circular_buffer.hpp"
+
+namespace lpipe_gen {
+
+struct ${struct_name} {
+${field_declarations}
+};
+
+constexpr lpipe::InterfaceDef kInterface_${const_name} = {
+    "${interface_name}",
+    ${max_records},
+    sizeof(${struct_name}),
+    alignof(${struct_name})
+};
+
+using ${struct_name}Buffer = lpipe::TypedCircularBuffer<${struct_name}>;
+
+} // namespace lpipe_gen

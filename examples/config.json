@@ -1,0 +1,23 @@
+{
+  "interfaces": [
+    {
+      "name": "vehicle_state",
+      "max_records": 64,
+      "fields": [
+        {"name": "speed_mps", "type": "float32"},
+        {"name": "gear", "type": "uint8"},
+        {"name": "rpm", "type": "uint32"},
+        {"name": "flags", "type": "uint8"}
+      ]
+    },
+    {
+      "name": "diagnostics",
+      "max_records": 16,
+      "fields": [
+        {"name": "error_code", "type": "int32"},
+        {"name": "severity", "type": "uint8"},
+        {"name": "payload", "type": "bytes", "size": 32}
+      ]
+    }
+  ]
+}
