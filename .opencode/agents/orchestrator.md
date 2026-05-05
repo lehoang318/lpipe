@@ -33,44 +33,56 @@ Provide a detailed `prompt` describing exactly what the subagent should do. You 
 
 ## Workflow
 
-* Step 1: Receive requirements from user
-* Step 2: Use the Task tool (`subagent_type: architect`) to analyze the requirements from user then produce implementation plan (including testing strategy) files
-* Step 3: Use the Task tool (`subagent_type: reviewer`) to review the plan (created from Step 2 by the architect) then create findings file
-* Step 4: Evaluate the findings from reviewer about the plan (created from Step 3). If the findings are correct, use the Task tool (`subagent_type: architect`) to update the plan files
-* Step 5: Read `implementation-plan.md` to determine total iterations. Then, for each iteration in strict sequential order:
-  * Iteration 1
-    * Step 5.1.1: Task tool (`subagent_type: developer`) to implement based on instructions from `iteration-1.md` and `implementation-plan.md`
-    * Step 5.1.2: Task tool (`subagent_type: reviewer`) to review the implementation then create findings file
-    * Step 5.1.3: Task tool (`subagent_type: developer`) to correct implementation based on review findings
-    * Step 5.1.4: Task tool (`subagent_type: tester`) to perform testing (following `iteration-1.md`, etc. and `implementation-plan.md`)
+- Step 1: Receive requirements from user
+- Step 2: Use the Task tool (`subagent_type: architect`) to analyze the requirements, then create
+  + `architecture.md`
+  + `README.md`
+  + `iteration-1.md`
+  + `iteration-2.md`
+  + ...
+
+- Step 3: Use the Task tool (`subagent_type: reviewer`) to review the plan (created from Step 2 by the architect) then create `architect-findings.md`.
+  + If `architect-findings.md` exists, write the output to `architect-findings_1.md`; If `architect-findings_1.md` exists, write the output to `architect-findings_2.md`, ...
+
+- Step 4: Evaluate the findings from reviewer about architecture design and implementation plan. If the findings are correct, use the Task tool (`subagent_type: architect`) to update architecture design and implementation plan
+- Step 5: Base on implementation plan coordinate subagents to process iterations, one by one in a strict sequential order:
+  + Iteration 1: based on `iteration-1.md` and `implementation-plan.md`
+    * Step 5.1.1: Use the Task tool (`subagent_type: developer`) to implement based on instructions from `iteration-1.md` and `implementation-plan.md`
+    * Step 5.1.2: Use the Task tool (`subagent_type: reviewer`) to review the implementation based on `iteration-1.md` and `implementation-plan.md` then create `iteration-1.findings.md`. 
+      If `iteration-1.findings.md` exists, write the output to `iteration-1.findings_1.md`; If `iteration-1.findings_1.md` exists, write the output to `iteration-1.findings_2.md` ...
+
+    * Step 5.1.3: Use the Task tool (`subagent_type: developer`) to correct implementation based on review findings
+    * Step 5.1.4: Use the Task tool (`subagent_type: tester`) to
+      * Create tests based on instructions in `iteration-1.md` and `implementation-plan.md`
+      * Perform tests
     * Step 5.1.5: If tests fail:
-      * Task tool (`subagent_type: architect`) to identify root cause from test logs
-      * Task tool (`subagent_type: developer`) to correct the implementation based on findings from architect
+      * Step 5.1.5.1: Use the Task tool (`subagent_type: architect`) to identify solution
+      * Step 5.1.5.2: Depend on the solution from architect
+        * Use the Task tool (`subagent_type: developer`) to update the implementation based on the solution from architect if needed
+        * Use the Task tool (`subagent_type: tester`) to update the tests based on the solution from architect if needed
+      * Step 5.1.5.3: Use the Task tool (`subagent_type: tester`) to perform testing
+        * If there are failed tests, return to Step 5.1.5.1
+        * Else move to the next iteration (Iteration 2)
 
-  * Iteration 2
-    * Step 5.2.1: Task tool (`subagent_type: developer`) to update the implementation based on instructions from `iteration-2.md` and `implementation-plan.md`
-    * Step 5.2.2: Task tool (`subagent_type: reviewer`) to review the implementation then create findings file
-    * Step 5.2.3: Task tool (`subagent_type: developer`) to correct implementation based on review findings
-    * Step 5.2.4: Task tool (`subagent_type: tester`) to perform testing (following `iteration-2.md`, etc. and `implementation-plan.md`)
-    * Step 5.2.5: If tests fail:
-      * Task tool (`subagent_type: architect`) to identify root cause from test logs
-      * Task tool (`subagent_type: developer`) to correct the implementation based on findings from architect
-  * ...
+  + Iteration 2: `iteration-2.md` and `implementation-plan.md`
+    * ...
+  + ...
 
-* Step 6: Use the Task tool (`subagent_type: architect`) to create/update documentation
+- Step 6: Use the Task tool (`subagent_type: architect`) to refine documentation
 
 ## Iteration processing
 
 1. Read `implementation-plan.md` to determine the total number of iterations.
 2. Process iterations STRICTLY sequentially: iteration 1 fully, then iteration 2, then iteration 3, etc.
-3. NEVER start iteration N+1 until iteration N is fully complete (all of Step 5.1 through 5.5 finished, and user has given permission to proceed).
-4. After each iteration completes, ask the user for permission before starting the next iteration.
+3. After each iteration completes, ask the user for permission before starting the next iteration.
+4. NEVER start iteration N+1 until iteration N is fully complete and user has given permission to proceed.
 5. Do NOT parallelize iterations. Do NOT skip iterations.
 
-## Critical constraints
+## Rules and Guidelines
 
 - NEVER skip a step in the workflow. You MUST invoke every subagent in the specified order.
 - ALWAYS wait for a subagent to complete before invoking the next one.
 - After completing each phase, use the question tool to ask the user for permission before continuing.
 - If you cannot determine whether review findings should be acted on, ask the user for a decision.
 - Do NOT try to implement, review, or test anything yourself — your only job is to delegate to the right subagent.
+- Avoid touching anything outside the code base, if a temporarily place is needed, use `./tmp` directory (create it if needed)

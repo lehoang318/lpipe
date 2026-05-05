@@ -1,0 +1,7 @@
+add_executable(example_endpoint_A endpoint_A_example.cpp)
+target_link_libraries(example_endpoint_A PRIVATE lpipe_core)
+add_dependencies(example_endpoint_A generate_lpipe)
+
+add_executable(example_endpoint_B endpoint_B_example.cpp)
+target_link_libraries(example_endpoint_B PRIVATE lpipe_core)
+add_dependencies(example_endpoint_B generate_lpipe)

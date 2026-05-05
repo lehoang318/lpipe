@@ -1,0 +1,10 @@
+function(add_lpipe_test name)
+    add_executable(${name} ${name}.cpp)
+    target_link_libraries(${name} PRIVATE lpipe_core)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+add_lpipe_test(test_shm)
+add_lpipe_test(test_circular_buffer)
+add_lpipe_test(test_generated)
+add_lpipe_test(test_integration)

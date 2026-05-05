@@ -1,0 +1,31 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <type_traits>
+#include "lpipe/common.hpp"
+#include "lpipe/circular_buffer.hpp"
+
+namespace lpipe_gen {
+
+struct ${struct_name} {
+${members}
+};
+
+static_assert(std::is_standard_layout_v<${struct_name}>);
+static_assert(std::is_trivially_copyable_v<${struct_name}>);
+// Guard against Python/C++ size mismatch (addresses review F#10)
+static_assert(sizeof(${struct_name}) == ${python_size},
+    "sizeof(${struct_name}) mismatch between Python generator and C++ compiler. "
+    "Rebuild generated headers.");
+
+constexpr lpipe::InterfaceDef kInterfaceDef_${iface_name} = {
+    "${iface_name}",
+    ${max_records},
+    ${python_record_size},   // aligned: align_up(sizeof(RecordHeader)+sizeof(T), alignof(T))
+    static_cast<uint32_t>(alignof(${struct_name}))
+};
+
+using ${iface_name}_Buffer = lpipe::TypedCircularBuffer<${struct_name}>;
+
+} // namespace lpipe_gen

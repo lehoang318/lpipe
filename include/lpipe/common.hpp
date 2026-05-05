@@ -1,80 +1,82 @@
 #pragma once
+
 #include <cstdint>
 #include <cstddef>
-#include <ostream>
+#include <atomic>
+#include <type_traits>
 
 namespace lpipe {
 
-constexpr uint64_t kMagic = 0x4C50495045000001ULL;  // 'LPIPE' + version suffix
-constexpr uint32_t kVersion = 1;
-constexpr uint32_t kMaxInterfaceNameLen = 63;
-constexpr uint32_t kCacheLineSize = 64;
+static constexpr uint32_t LPIPE_MAGIC            = 0x4C504950;  // "LPIP"
+static constexpr uint32_t LPIPE_VERSION           = 1;
+static constexpr uint32_t LPIPE_MAX_INTERFACES    = 64;
+static constexpr uint64_t LPIPE_MAX_BYTES_ATTR    = 65536;       // 64 KiB max for 'bytes' type
+static constexpr uint32_t LPIPE_MAX_INTERFACE_NAME = 63;         // leave room for null terminator
 
-enum class Error {
-    Ok = 0,
-    InvalidArg,
-    Exists,
-    NotFound,
-    Busy,
-    Overflow,
-    Corrupted,
+enum class Role : uint8_t {
+    Sender   = 0,
+    Receiver = 1,
 };
 
-inline std::ostream& operator<<(std::ostream& os, Error e) {
-    switch (e) {
-        case Error::Ok: return os << "Ok";
-        case Error::InvalidArg: return os << "InvalidArg";
-        case Error::Exists: return os << "Exists";
-        case Error::NotFound: return os << "NotFound";
-        case Error::Busy: return os << "Busy";
-        case Error::Overflow: return os << "Overflow";
-        case Error::Corrupted: return os << "Corrupted";
-        default: return os << static_cast<int>(e);
-    }
-}
-
-// 16-byte header prepended to every user record in shared memory
-struct alignas(8) RecordHeader {
-    uint64_t tx_timestamp_ns;    // offset 0  (8 bytes)  CLOCK_MONOTONIC
-    uint32_t sync;               // offset 8  (4 bytes)  0=empty, 1=writing, 2=ready
-    uint8_t  record_counter;     // offset 12 (1 byte)   auto-incremented 0-255
-    uint8_t  padding[3];         // offset 13 (3 bytes)
-};
-static_assert(sizeof(RecordHeader) == 16, "RecordHeader size must be 16");
-
-// Metadata for one interface, stored in the global header region
-struct InterfaceMetadata {
-    char     name[kMaxInterfaceNameLen + 1];
-    uint32_t max_records;
-    uint32_t record_size;        // total bytes per slot = sizeof(RecordHeader) + aligned_user_size
-    uint64_t data_offset;        // offset from shm base to first record
-    uint32_t user_struct_size;   // size of user-defined struct
-    uint32_t user_struct_offset_in_record; // = sizeof(RecordHeader) = 16
-};
-
-// Header at the very start of the shared memory segment
-struct alignas(8) GlobalHeader {
-    uint64_t magic;
+struct alignas(64) ShmHeader {
+    uint32_t magic;
     uint32_t version;
-    uint32_t num_interfaces;
+    uint32_t interface_count;
+    std::atomic<uint32_t> initialized; // 0=creating, 1=ready (release-store after all descriptors written)
     uint64_t total_size;
-    uint64_t metadata_offset;
-    uint64_t data_offset;
+    uint32_t creator_pid;         // PID of process that created the shm (sender of first interface)
+    uint8_t  _reserved[32];
+    // total_size follows initialized (both 4 bytes) to keep sizeof == 64
 };
-static_assert(sizeof(GlobalHeader) == 40, "GlobalHeader size must be 40");
+static_assert(sizeof(ShmHeader) == 64, "ShmHeader must be exactly 64 bytes");
 
-// Runtime definition used to compute layout (also used by code generator)
+struct InterfaceDesc {
+    char     name[64];
+    uint32_t max_records;
+    uint32_t record_size;       // sizeof(RecordHeader) + sizeof(UserStruct) padded
+    uint64_t buffer_offset;     // byte offset from shm base to slot 0
+    uint64_t meta_offset;       // byte offset from shm base to InterfaceMeta
+    uint8_t  _reserved[40];
+};
+static_assert(sizeof(InterfaceDesc) == 128, "InterfaceDesc must be exactly 128 bytes");
+
+struct RecordHeader {
+    uint8_t   record_counter;
+    uint8_t   _reserved[7];
+    uint64_t  tx_timestamp_ns;
+};
+static_assert(sizeof(RecordHeader) == 16, "RecordHeader must be exactly 16 bytes");
+
+struct alignas(64) InterfaceMeta {
+    std::atomic<uint32_t> write_index;
+    std::atomic<uint32_t> read_index;
+    std::atomic<uint64_t> session_id;   // per-interface: acquire/release access for sender restart detection
+    std::atomic<uint32_t> sender_pid;   // PID of the sender process for THIS interface (0 = none)
+    uint8_t               next_counter; // persisted on every push (best-effort, not authoritative across sessions)
+    uint8_t               _padding[43];
+};
+static_assert(sizeof(InterfaceMeta) == 64, "InterfaceMeta must be exactly 64 bytes");
+
+// Description of an interface known at compile-time (from generated code)
 struct InterfaceDef {
     const char* name;
     uint32_t    max_records;
-    uint32_t    user_struct_size;
-    uint32_t    user_struct_align;
+    uint32_t    record_size;
+    uint32_t    record_align;
 };
 
-// Utility: align up
-inline uint64_t AlignUp(uint64_t value, uint64_t alignment) {
-    uint64_t mask = alignment - 1;
-    return (value + mask) & ~mask;
-}
+// Per-interface configuration passed to Endpoint constructor
+struct InterfaceConfig {
+    InterfaceDef def;
+    Role         role;
+};
+
+// Lock-free assertions — build must fail if atomics are not lock-free
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+    "lpipe requires lock-free std::atomic<uint32_t>");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+    "lpipe requires lock-free std::atomic<uint64_t> (session_id on 64-bit platforms)");
+static_assert(std::atomic<uint8_t>::is_always_lock_free,
+    "lpipe requires lock-free std::atomic<uint8_t>");
 
 } // namespace lpipe

@@ -1,132 +1,128 @@
-# lpipe Implementation Plan
+# LPIPE Implementation Plan
 
-## Overview
+## Master Plan Overview
 
-`lpipe` is a dependency-free C++17 Local IPC library using POSIX shared memory. Processes communicate through typed interfaces defined in JSON. Each interface is backed by a circular buffer in shared memory. The library auto-calculates shared memory layout, abstracts POSIX shm details, and provides lock-free(ish) per-slot synchronization.
+This document provides the high-level roadmap for implementing the lpipe library. Each iteration is described in full detail in its own file (`iteration-N.md`). Implementations must be executed sequentially — each iteration's acceptance criteria must be satisfied before proceeding to the next.
 
-## Architecture
+| Iteration | Name / Focus | Brief Summary | Key Deliverables |
+|-----------|-------------|---------------|-----------------|
+| **1** | Core Primitives | Shared memory RAII wrapper, lock-free SPSC circular buffer, error codes, layout structures (with per-interface session_id and sender_pid in InterfaceMeta, creator_pid in ShmHeader), synchronization protocol | `ShmRegion`, `TypedCircularBuffer<T>`, `RecordHeader`, `InterfaceMeta`, `Role` enum, `InterfaceConfig`, unit tests for shm and buffer |
+| **2** | JSON Validation | Python tooling to parse and validate JSON interface configurations with clear error messages | `schema.py`, `test_validation.py`, `example_interfaces.json` |
+| **3** | Code Generation | Python generator reads validated JSON and emits C++ headers with struct definitions, `static_assert` size guards, and layout offset constants | `lpipe_gen.py`, template files, generated headers, compilation test |
+| **4** | Endpoint API & Integration | Single `Endpoint` class with per-interface role declarations; shm creation by sender of first interface; crash recovery (per-interface session_id), layout validation, bounds checking, per-interface byte-range fcntl sender exclusivity; fork-based integration test with per-interface roles | `Endpoint`, integration test, example programs |
+| **5** | Polish | Performance benchmarks (latency & throughput), edge-case hardening (signal safety, stale shm cleanup, fcntl fallback), complete README, final architecture doc sync | Benchmarks, README, hardening fixes, final documentation |
 
-### Shared Memory Layout
+---
 
-The shared memory area is laid out sequentially as follows (all offsets are 64-byte aligned to avoid false sharing):
+## Execution Order
 
-```
-+--------------------------------------------------+
-| GlobalHeader (40 bytes, padded to 64)            |
-+--------------------------------------------------+
-| InterfaceMetadata[0]                              |
-| InterfaceMetadata[1]                              |
-| ...                                               |
-| InterfaceMetadata[num_interfaces - 1]             |
-+--------------------------------------------------+
-| (padding to 64-byte alignment)                    |
-+--------------------------------------------------+
-| Interface 0 Data: Record[slot 0]                  |
-|                   Record[slot 1]                  |
-|                   ...                             |
-|                   Record[slot max_records-1]      |
-+--------------------------------------------------+
-| (padding to 64-byte alignment)                    |
-+--------------------------------------------------+
-| Interface 1 Data: Record[slot 0]                  |
-|                   ...                             |
-+--------------------------------------------------+
-```
-
-### Record Structure
-
-Each record consists of a fixed 16-byte internal header followed by the user-defined struct:
+Iterations must be completed **one by one, in numerical order**:
 
 ```
-+--------------------------------------------------+
-| RecordHeader (16 bytes)                           |
-|   - tx_timestamp_ns: uint64_t                     |
-|   - sync: uint32_t  (0=empty, 1=writing, 2=ready) |
-|   - record_counter: uint8_t (0-255, auto-inc)     |
-|   - padding: uint8_t[3]                           |
-+--------------------------------------------------+
-| UserStruct (size computed from JSON schema)       |
-+--------------------------------------------------+
+Iteration 1 ──► Iteration 2 ──► Iteration 3 ──► Iteration 4 ──► Iteration 5
+     ▲               │               │               │               │
+     │               │               │               │               │
+     └───────────────┴───────────────┴───────────────┴───────────────┘
+                    (Iteration 2 is independent of 1)
 ```
 
-**Layout rationale:** `tx_timestamp_ns` is placed first to avoid internal padding. A `uint64_t` requires 8-byte alignment; placing it after `uint32_t sync` would insert 4 bytes of padding and expand the struct to 24 bytes. The ordering above yields exactly 16 bytes with `alignas(8)`.
+- **Iteration 1**: No dependencies. Foundation for all subsequent C++ work.
+- **Iteration 2**: No dependencies. Can run in parallel with Iteration 1, but must complete before Iteration 3.
+- **Iteration 3**: Depends on Iteration 2 (schema validation). Compilation tests depend on Iteration 1 headers.
+- **Iteration 4**: Depends on Iteration 1 (core primitives) and Iteration 3 (generated headers).
+- **Iteration 5**: Depends on all previous iterations.
 
-### Synchronization Model
+---
 
-- **One sender and one receiver per interface.** This assumption allows a simple per-slot atomic state machine.
-- The sender writes into the next slot, waits until the slot is `empty` (0), acquires it (`writing`=1), writes payload + header, then marks it `ready` (2).
-- The receiver polls the next slot. If `ready` (2), it reads payload, verifies the record counter is consecutive, marks the slot `empty` (0), and advances.
-- Record counter wrapping (0-255) is expected; non-consecutive values signal data loss.
-- Memory ordering is enforced via `__atomic` builtins (sequentially consistent for state transitions, release/acquire where appropriate).
+## Detailed Plans
 
-### Workflow
+Full implementation details for each iteration are in the corresponding file:
 
-1. User writes a JSON configuration file defining all interfaces.
-2. `scripts/validate.py` validates the JSON.
-3. `scripts/lpipe_gen.py` generates C++ headers (`lpipe_gen_*.hpp`) containing user structs, interface metadata, and typed buffer aliases.
-4. Application code includes generated headers and links against `liblpipe_core.a`.
-5. Sender process initializes shared memory using the generated metadata.
-6. Receiver process attaches to the same shared memory by name.
-7. Both sides communicate via `lpipe::TypedCircularBuffer<T>`.
+- [Iteration 1](./iteration-1.md) — Core Primitives: shared memory, circular buffer, synchronization
+- [Iteration 2](./iteration-2.md) — JSON Schema & Validation
+- [Iteration 3](./iteration-3.md) — Code Generation
+- [Iteration 4](./iteration-4.md) — Endpoint API & Integration
+- [Iteration 5](./iteration-5.md) — Polish: benchmarks, examples, documentation
 
-## Component Breakdown
+---
 
-| Component | Files | Responsibility |
-|-----------|-------|----------------|
-| Common Types | `include/lpipe/common.hpp` | GlobalHeader, RecordHeader, InterfaceMetadata, InterfaceDef, errors |
-| Shared Memory | `include/lpipe/shm.hpp`, `src/shm.cpp` | POSIX shm create/open/map/unlink; layout calculation |
-| Synchronization | `include/lpipe/sync.hpp`, `src/sync.cpp` | Atomic spinlocks, per-slot state machine, nanosecond timestamp |
-| Circular Buffer | `include/lpipe/circular_buffer.hpp`, `src/circular_buffer.cpp` | Per-interface circular buffer: Write, Read, TryWrite, TryRead |
-| JSON Validation | `scripts/validate.py` | Validate JSON schema, field types, limits, uniqueness |
-| Code Generation | `scripts/lpipe_gen.py`, `templates/interface.hpp.in` | Generate C++ headers from validated JSON |
-| High-Level API | `include/lpipe/lpipe.hpp` | ShmManager wrapper, convenience context class |
-| Tests | `tests/*.cpp`, `tests/*.py` | Unit tests, integration tests, benchmarks |
-| Build System | `CMakeLists.txt` | Library, tests, examples, code-generation custom commands |
+## Key Design Decisions
 
-## Iteration Roadmap
+These changes are reflected in all iteration plans:
 
-| Iteration | Focus | Key Deliverables |
-|-----------|-------|------------------|
-| **1** | Core Infrastructure | Shared memory abstraction, circular buffer, sync primitives, JSON validation, unit tests |
-| **2** | Code Generation & Build | Python generator, C++ template rendering, CMake integration, typed buffer wrappers, example programs |
-| **3** | Integration & Quality | Multi-process integration tests, latency/throughput benchmarks, documentation |
+| Decision | Rationale |
+|----------|-----------|
+| `ready_flag` removed from `RecordHeader` | Redundant with monotonic index protocol; eliminates `Error::NotReady` |
+| Counter state moved from `TypedCircularBuffer` to `Endpoint` | Enables on-demand buffer creation without counter reset |
+| `ShmRegion` stores shm name for `shm_unlink` | Enables RAII cleanup of shared memory |
+| `ShmRegion::Mode::CreateOrOpen` for shm creator | Crash recovery: detects existing segment, resumes without zeroing |
+| `session_id` in `InterfaceMeta` (per-interface) | Each interface's receiver can independently detect its sender restart for counter reset. `std::atomic<uint64_t>` for safe cross-process acquire-load. |
+| `sender_pid` in `InterfaceMeta` (per-interface) | Tracks which process is the sender for each specific interface. `std::atomic<uint32_t>` for safe cross-process read. |
+| `creator_pid` in `ShmHeader` | Tracks which process created the shared memory (sender of first interface). Historical — not for liveness checks. |
+| `ShmHeader.initialized` flag | Prevents startup race: creator sets to 1 after all descriptors written; opener spin-waits before validating layout. |
+| Single `Endpoint` class with per-interface `Role` | Replaces separate Sender/Receiver; enables processes to be both sender and receiver on different interfaces |
+| Per-interface `InterfaceConfig` array | Each process declares its role (Sender/Receiver) per interface |
+| SHM creation by sender of first interface | The process that is Sender for interface[0] creates the shm; the other process opens it |
+| Per-interface byte-range `fcntl(F_SETLK)` locks | Multiple senders in different processes for different interfaces can coexist; crash isolation per interface |
+| `next_counter` in `InterfaceMeta` | Persists counter on every push (best-effort). Written BEFORE release fence so visibility guaranteed if index advanced. Counter sequence is session-local; resets to 1 on sender restart (new session). |
+| `O_CLOEXEC` on shm fd | Prevents fd leaks to child processes |
+| Placement-new (not `memset`) for atomic objects | Avoids undefined behavior on shared memory atomics |
+| `static_assert(is_always_lock_free)` | Compile-time enforcement of lock-free atomics |
+| `static_assert(sizeof(...) == python_size)` | Catches Python/C++ layout divergence |
 
-## Dependencies Between Iterations
+---
 
-- **Iteration 2 depends on Iteration 1**: code generation produces structs that rely on `common.hpp`, `circular_buffer.hpp`, and `shm.hpp`.
-- **Iteration 3 depends on Iteration 2**: integration tests use the generated headers and the CMake build to compile sender/receiver binaries.
-- Circular buffer tests in Iteration 1 must pass before Iteration 2 can reliably integrate typed wrappers.
-- JSON validation in Iteration 1 must pass before Iteration 2 can safely feed configs into the generator.
+## Quality Gates
 
-## Testing Strategy
+Before moving to the next iteration, the following must be true:
 
-### Unit Tests (Iteration 1)
-- **C++ tests**: Minimal custom assertion macros (no external test framework). Each test is a `main()` that runs sub-tests and prints PASS/FAIL.
-  - `test_shm`: Create, map, write/read header, unlink, idempotency.
-  - `test_sync`: Spinlock acquire/release, two-thread counter stress test.
-  - `test_circular_buffer`: Single-threaded write/read, wrap-around, counter integrity, backpressure (full buffer), corruption detection.
-- **Python tests**: `unittest` from stdlib.
-  - `test_validate.py`: Valid config, empty struct, bad types, invalid max_records, duplicate names.
+- [ ] All tests for the current iteration pass (`ctest` returns 0)
+- [ ] Build succeeds with zero warnings at `-Wall -Wextra -Wpedantic`
+- [ ] No undefined behavior (Valgrind/TSan clean for C++ tests)
+- [ ] Acceptance criteria checklist in `iteration-N.md` is fully checked
+- [ ] No stale shared memory leaks (`ls /dev/shm/ | grep lpipe` is empty after tests)
+- [ ] All new code follows the project style and conventions established in earlier iterations
 
-### Generated Code Tests (Iteration 2)
-- `test_generated.cpp`: Compiles generated headers, initializes sender+receiver contexts, writes/reads typed structs, verifies field values.
+---
 
-### Integration Tests (Iteration 3)
-- `tests/integration_test.cpp`: Uses `fork()` to spawn sender and receiver. Sender writes 100,000 records; receiver verifies 100% consecutive counters and payload integrity. Communicates result back via pipe.
-- `tests/benchmark.cpp`: Fork-based benchmark. Measures end-to-end latency (sender timestamp vs receiver timestamp) and throughput over 1,000,000 records.
+## Summary of All Files
 
-### Success Criteria
-- All `ctest` targets pass.
-- Zero missed records in integration test.
-- Benchmark average latency < 1,000 ns per message (best-effort target; exact number may vary by hardware).
+| File | Iteration | Action |
+|------|-----------|--------|
+| `CMakeLists.txt` | 1 | Create |
+| `src/CMakeLists.txt` | 1 | Create (updated in I3, I4) |
+| `include/lpipe/error.hpp` | 1 | Create |
+| `include/lpipe/common.hpp` | 1 | Create (Role enum, InterfaceConfig added) |
+| `include/lpipe/shm.hpp` | 1 | Create |
+| `include/lpipe/circular_buffer.hpp` | 1 | Create |
+| `include/lpipe/endpoint.hpp` | 4 | Create |
+| `src/shm.cpp` | 1 | Create |
+| `src/endpoint.cpp` | 4 | Create |
+| `tests/CMakeLists.txt` | 1 | Create (updated in I3, I4) |
+| `tests/test_shm.cpp` | 1 | Create |
+| `tests/test_circular_buffer.cpp` | 1 | Create |
+| `tests/test_generated.cpp` | 3 | Create |
+| `tests/test_integration.cpp` | 4 | Create |
+| `scripts/schema.py` | 2 | Create |
+| `scripts/lpipe_gen.py` | 3 | Create |
+| `scripts/test_validation.py` | 2 | Create |
+| `templates/interface_hpp.tmpl` | 3 | Create |
+| `templates/layout_hpp.tmpl` | 3 | Create |
+| `templates/all_hpp.tmpl` | 3 | Create |
+| `config/example_interfaces.json` | 2 | Create |
+| `examples/CMakeLists.txt` | 4 | Create |
+| `examples/endpoint_A_example.cpp` | 4 | Create |
+| `examples/endpoint_B_example.cpp` | 4 | Create |
+| `benchmarks/CMakeLists.txt` | 5 | Create |
+| `benchmarks/bench_latency.cpp` | 5 | Create |
+| `benchmarks/bench_throughput.cpp` | 5 | Create |
+| `README.md` | 5 | Create |
+| `architecture.md` | (pre) | Updated: all Critical/Major findings addressed; per-interface Endpoint model |
 
-## Assumptions & Constraints
-
-1. **One sender, one receiver per interface.** Multi-sender or multi-receiver scenarios are out of scope; the sync primitive is a simple per-slot state machine.
-2. **8-bit record counter limitation.** A full lap of 256 records without the receiver reading cannot be distinguished from no new data. The receiver relies on consecutiveness, not absolute sequence numbers.
-3. **Co-located processes.** Both processes run on the same machine with the same endianness and pointer size.
-4. **No external dependencies.** Only C++17 standard library, POSIX APIs (`shm_open`, `mmap`, `ftruncate`, `clock_gettime`), and Python 3.10+ stdlib.
-5. **GCC compiler.** Primary target is GCC on Linux. Code uses GCC `__atomic` builtins for explicit memory ordering in shared memory.
-6. **Shared memory cleanup.** The OS does not automatically remove POSIX shared memory segments on process exit. Users must call `Unlink()` or use `shm_unlink` manually. The test suite cleans up after itself.
-7. **Atomic lock-freedom.** We assume `uint32_t` atomic operations are lock-free on the target hardware (true for x86_64 and AArch64).
-8. **Cache-line alignment.** Data sections are aligned to 64 bytes to prevent false sharing between interfaces.
+**Removed files** (from old Sender/Receiver model):
+| `include/lpipe/sender.hpp` | — | Replaced by `endpoint.hpp` |
+| `include/lpipe/receiver.hpp` | — | Replaced by `endpoint.hpp` |
+| `src/sender.cpp` | — | Replaced by `endpoint.cpp` |
+| `src/receiver.cpp` | — | Replaced by `endpoint.cpp` |
+| `examples/sender_example.cpp` | — | Replaced by `endpoint_A_example.cpp` / `endpoint_B_example.cpp` |
+| `examples/receiver_example.cpp` | — | Replaced by `endpoint_A_example.cpp` / `endpoint_B_example.cpp` |

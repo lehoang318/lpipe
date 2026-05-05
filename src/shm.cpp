@@ -1,258 +1,285 @@
 #include "lpipe/shm.hpp"
-#include "lpipe/common.hpp"
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
 #include <cstring>
 #include <cerrno>
-#include <algorithm>
+#include <ctime>
+#include <stdexcept>
+#include <cstdio>
 
 namespace lpipe {
 
-// ---------------------------------------------------------------------------
-// SharedMemory
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------
+// Constructor
+// ---------------------------------------------------------------
+ShmRegion::ShmRegion(const char* name, size_t size, Mode mode, bool* out_created)
+{
+    // Validate name length
+    size_t name_len = std::strlen(name);
+    if (name_len >= sizeof(name_)) {
+        throw std::invalid_argument("shm name too long (max 255 chars)");
+    }
+    std::strncpy(name_, name, sizeof(name_) - 1);
+    name_[sizeof(name_) - 1] = '\0';
 
-std::optional<SharedMemory> SharedMemory::Create(const char* name, size_t size) {
-    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0666);
-    if (fd < 0) {
-        return std::nullopt;
+    bool created = false;
+
+    switch (mode) {
+        case Mode::CreateOnly: {
+            fd_ = shm_open(name, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+            if (fd_ < 0) {
+                if (errno == EEXIST) {
+                    throw std::runtime_error("shm segment already exists");
+                }
+                throw std::runtime_error(std::string("shm_open CreateOnly failed: ") +
+                                         std::strerror(errno));
+            }
+            created = true;
+            // CreateOnly does NOT set should_unlink_: the segment persists after this
+            // ShmRegion is destroyed. Cleanup is the responsibility of the
+            // process that uses CreateOrOpen (the actual shm owner).
+            should_unlink_ = false;
+            break;
+        }
+
+        case Mode::OpenOnly: {
+            // Retry with exponential backoff on ENOENT
+            int retries = 0;
+            const int max_retries = 10;
+            int delay_ms = 1;
+
+            while (true) {
+                fd_ = shm_open(name, O_RDWR | O_CLOEXEC, 0);
+                if (fd_ >= 0) break;
+
+                if (errno == ENOENT && retries < max_retries) {
+                    struct timespec ts;
+                    ts.tv_sec = delay_ms / 1000;
+                    ts.tv_nsec = (delay_ms % 1000) * 1'000'000LL;
+                    // Retry nanosleep on EINTR
+                    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    delay_ms = delay_ms * 2;
+                    if (delay_ms > 512) delay_ms = 512;
+                    retries++;
+                    continue;
+                }
+
+                throw std::runtime_error(std::string("shm_open OpenOnly failed: ") +
+                                         std::strerror(errno));
+            }
+
+            // fstat size check — prevent SIGBUS
+            struct stat st;
+            if (fstat(fd_, &st) < 0) {
+                close(fd_);
+                fd_ = -1;
+                throw std::runtime_error(std::string("fstat failed: ") +
+                                         std::strerror(errno));
+            }
+            if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < size) {
+                close(fd_);
+                fd_ = -1;
+                throw std::runtime_error("shm size mismatch: expected >= " +
+                                         std::to_string(size) + ", got " +
+                                         std::to_string(st.st_size));
+            }
+            created = false;
+            should_unlink_ = false;
+            break;
+        }
+
+        case Mode::CreateOrOpen: {
+            // Try CreateOnly first
+            fd_ = shm_open(name, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+            if (fd_ >= 0) {
+                created = true;
+                should_unlink_ = true;
+            } else if (errno == EEXIST) {
+                // Fall back to OpenOnly
+                fd_ = shm_open(name, O_RDWR | O_CLOEXEC, 0);
+                if (fd_ < 0) {
+                    throw std::runtime_error(std::string("shm_open CreateOrOpen (fallback) failed: ") +
+                                             std::strerror(errno));
+                }
+                // fstat size check
+                struct stat st;
+                if (fstat(fd_, &st) < 0) {
+                    close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error(std::string("fstat failed: ") +
+                                             std::strerror(errno));
+                }
+                if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < size) {
+                    close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("shm size mismatch: expected >= " +
+                                             std::to_string(size) + ", got " +
+                                             std::to_string(st.st_size));
+                }
+                created = false;
+                should_unlink_ = false;
+            } else {
+                throw std::runtime_error(std::string("shm_open CreateOrOpen failed: ") +
+                                         std::strerror(errno));
+            }
+            break;
+        }
+
+        case Mode::Recreate: {
+            fd_ = shm_open(name, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (fd_ < 0) {
+                throw std::runtime_error(std::string("shm_open Recreate failed: ") +
+                                         std::strerror(errno));
+            }
+            created = true;
+            should_unlink_ = true;
+            break;
+        }
     }
-    if (ftruncate(fd, static_cast<off_t>(size)) < 0) {
-        close(fd);
-        shm_unlink(name);
-        return std::nullopt;
+
+    // O_CLOEXEC fallback: if kernel doesn't support O_CLOEXEC flag in shm_open,
+    // set it via fcntl. We always set it unconditionally for safety.
+    int flags = fcntl(fd_, F_GETFD);
+    if (flags >= 0 && !(flags & FD_CLOEXEC)) {
+        if (fcntl(fd_, F_SETFD, flags | FD_CLOEXEC) < 0) {
+            // Non-fatal for CLOEXEC fallback
+        }
     }
-    void* addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (addr == MAP_FAILED) {
-        close(fd);
-        shm_unlink(name);
-        return std::nullopt;
+
+    // For fresh creates (and Recreate), truncate to size
+    if (created) {
+        if (ftruncate(fd_, static_cast<off_t>(size)) < 0) {
+            if (should_unlink_) {
+                shm_unlink(name_);
+            }
+            close(fd_);
+            fd_ = -1;
+            throw std::runtime_error(std::string("ftruncate failed: ") +
+                                     std::strerror(errno));
+        }
     }
-    return SharedMemory(fd, addr, size, name);
+
+    // mmap
+    data_ = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (data_ == MAP_FAILED) {
+        if (created) {
+            shm_unlink(name_);
+        }
+        close(fd_);
+        fd_ = -1;
+        throw std::runtime_error(std::string("mmap failed: ") +
+                                 std::strerror(errno));
+    }
+
+    size_ = size;
+
+    // For Recreate mode, zero-initialize the region
+    if (mode == Mode::Recreate && created) {
+        std::memset(data_, 0, size_);
+    }
+
+    if (out_created) {
+        *out_created = created;
+    }
 }
 
-std::optional<SharedMemory> SharedMemory::Open(const char* name) {
-    int fd = shm_open(name, O_RDWR, 0666);
-    if (fd < 0) {
-        return std::nullopt;
+// ---------------------------------------------------------------
+// acquire_byte_range_lock
+// ---------------------------------------------------------------
+bool ShmRegion::acquire_byte_range_lock(off_t offset, off_t length) {
+    struct flock lock;
+    lock.l_type   = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    lock.l_start  = offset;
+    lock.l_len    = length;
+    lock.l_pid    = 0;
+
+    int ret = fcntl(fd_, F_SETLK, &lock);
+    if (ret == 0) {
+        return true;
     }
-
-    // Two-step mmap: first map one page to read GlobalHeader.total_size
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size < 0) {
-        close(fd);
-        return std::nullopt;
+    if (errno == EAGAIN || errno == EACCES) {
+        return false;
     }
-    size_t map_size = static_cast<size_t>(page_size);
-
-    void* tmp = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (tmp == MAP_FAILED) {
-        close(fd);
-        return std::nullopt;
-    }
-
-    // Read total_size from GlobalHeader
-    auto* gh = static_cast<GlobalHeader*>(tmp);
-    uint64_t total_size = gh->total_size;
-
-    munmap(tmp, map_size);
-
-    // Sanity check: total_size must be at least sizeof(GlobalHeader) and reasonable
-    if (total_size < sizeof(GlobalHeader) || total_size > 1024ULL * 1024 * 1024) {
-        close(fd);
-        return std::nullopt;
-    }
-
-    // Second mmap with the full size
-    void* addr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (addr == MAP_FAILED) {
-        close(fd);
-        return std::nullopt;
-    }
-
-    return SharedMemory(fd, addr, total_size, name);
+    throw std::runtime_error(std::string("fcntl F_SETLK failed: ") +
+                             std::strerror(errno));
 }
 
-bool SharedMemory::Unlink(const char* name) {
-    return shm_unlink(name) == 0;
-}
-
-SharedMemory::SharedMemory(int fd, void* data, size_t size, const char* name)
-    : fd_(fd), data_(data), size_(size), name_(name) {}
-
-SharedMemory::~SharedMemory() {
-    if (data_ && data_ != MAP_FAILED) {
+// ---------------------------------------------------------------
+// release — cleanup helper
+// ---------------------------------------------------------------
+void ShmRegion::release() noexcept {
+    if (data_ != nullptr && data_ != MAP_FAILED) {
         munmap(data_, size_);
     }
     if (fd_ >= 0) {
-        close(fd_);
+        close(fd_);  // releases all fcntl locks automatically
     }
+    if (should_unlink_ && name_[0] != '\0') {
+        shm_unlink(name_);
+    }
+    data_          = nullptr;
+    size_          = 0;
+    fd_            = -1;
+    should_unlink_ = false;
+    name_[0]       = '\0';
 }
 
-SharedMemory::SharedMemory(SharedMemory&& other) noexcept
-    : fd_(other.fd_), data_(other.data_), size_(other.size_), name_(other.name_) {
-    other.fd_ = -1;
-    other.data_ = nullptr;
-    other.size_ = 0;
-    other.name_ = nullptr;
+// ---------------------------------------------------------------
+// Move constructor
+// ---------------------------------------------------------------
+ShmRegion::ShmRegion(ShmRegion&& other) noexcept
+    : data_(other.data_)
+    , size_(other.size_)
+    , fd_(other.fd_)
+    , should_unlink_(other.should_unlink_)
+{
+    // Use memcpy + explicit null-termination to avoid GCC strncpy truncation warning.
+    // The source is guaranteed to be null-terminated (it was written by a ShmRegion).
+    std::memcpy(name_, other.name_, sizeof(name_));
+    name_[sizeof(name_) - 1] = '\0';
+
+    other.data_          = nullptr;
+    other.size_          = 0;
+    other.fd_            = -1;
+    other.should_unlink_ = false;
+    other.name_[0]       = '\0';
 }
 
-SharedMemory& SharedMemory::operator=(SharedMemory&& other) noexcept {
+// ---------------------------------------------------------------
+// Move assignment
+// ---------------------------------------------------------------
+ShmRegion& ShmRegion::operator=(ShmRegion&& other) noexcept {
     if (this != &other) {
-        // Clean up current state
-        if (data_ && data_ != MAP_FAILED) {
-            munmap(data_, size_);
-        }
-        if (fd_ >= 0) {
-            close(fd_);
-        }
-        fd_ = other.fd_;
-        data_ = other.data_;
-        size_ = other.size_;
-        name_ = other.name_;
-        other.fd_ = -1;
-        other.data_ = nullptr;
-        other.size_ = 0;
-        other.name_ = nullptr;
+        release();
+
+        data_          = other.data_;
+        size_          = other.size_;
+        fd_            = other.fd_;
+        should_unlink_ = other.should_unlink_;
+        std::memcpy(name_, other.name_, sizeof(name_));
+        name_[sizeof(name_) - 1] = '\0';
+
+        other.data_          = nullptr;
+        other.size_          = 0;
+        other.fd_            = -1;
+        other.should_unlink_ = false;
+        other.name_[0]       = '\0';
     }
     return *this;
 }
 
-// ---------------------------------------------------------------------------
-// ShmManager
-// ---------------------------------------------------------------------------
-
-void ShmManager::CalculateLayout(
-    const InterfaceDef* defs, size_t num_defs,
-    uint64_t& metadata_offset, uint64_t& data_offset, uint64_t& total_size,
-    std::vector<uint32_t>& record_sizes,
-    std::vector<uint64_t>& data_offsets) const
-{
-    metadata_offset = AlignUp(sizeof(GlobalHeader), kCacheLineSize);
-    uint64_t data_start = AlignUp(metadata_offset + num_defs * sizeof(InterfaceMetadata), kCacheLineSize);
-    data_offset = data_start;
-
-    record_sizes.resize(num_defs);
-    data_offsets.resize(num_defs);
-
-    uint64_t current_data_offset = data_start;
-    for (size_t i = 0; i < num_defs; ++i) {
-        uint32_t aligned_user = AlignUp(defs[i].user_struct_size, defs[i].user_struct_align);
-        aligned_user = std::max(aligned_user, 8u); // at least 8 bytes
-        uint32_t rec_size = sizeof(RecordHeader) + aligned_user;
-        rec_size = static_cast<uint32_t>(AlignUp(rec_size, 8));
-        record_sizes[i] = rec_size;
-
-        data_offsets[i] = current_data_offset;
-
-        uint64_t interface_data_size = static_cast<uint64_t>(defs[i].max_records) * rec_size;
-        interface_data_size = AlignUp(interface_data_size, kCacheLineSize);
-        current_data_offset += interface_data_size;
-    }
-
-    total_size = current_data_offset;
-}
-
-bool ShmManager::Initialize(const char* name, const InterfaceDef* defs, size_t num_defs) {
-    uint64_t metadata_offset = 0, data_offset = 0, total_size = 0;
-    std::vector<uint32_t> record_sizes;
-    std::vector<uint64_t> data_offsets;
-
-    CalculateLayout(defs, num_defs, metadata_offset, data_offset, total_size,
-                    record_sizes, data_offsets);
-
-    auto shm = SharedMemory::Create(name, static_cast<size_t>(total_size));
-    if (!shm) {
-        return false;
-    }
-    shm_ = std::move(shm);
-    total_size_ = static_cast<size_t>(total_size);
-
-    uint8_t* base = static_cast<uint8_t*>(shm_->data());
-
-    // Write GlobalHeader
-    auto* gh = reinterpret_cast<GlobalHeader*>(base);
-    gh->magic = kMagic;
-    gh->version = kVersion;
-    gh->num_interfaces = static_cast<uint32_t>(num_defs);
-    gh->total_size = total_size;
-    gh->metadata_offset = metadata_offset;
-    gh->data_offset = data_offset;
-
-    // Write InterfaceMetadata array
-    auto* meta = reinterpret_cast<InterfaceMetadata*>(base + metadata_offset);
-    for (size_t i = 0; i < num_defs; ++i) {
-        std::memset(meta[i].name, 0, sizeof(meta[i].name));
-        std::strncpy(meta[i].name, defs[i].name, kMaxInterfaceNameLen);
-        meta[i].name[kMaxInterfaceNameLen] = '\0';
-        meta[i].max_records = defs[i].max_records;
-        meta[i].record_size = record_sizes[i];
-        meta[i].data_offset = data_offsets[i];
-        meta[i].user_struct_size = defs[i].user_struct_size;
-        meta[i].user_struct_offset_in_record = sizeof(RecordHeader); // 16
-    }
-
-    // Zero-initialize all record headers in every interface data region
-    // This handles reused shared memory segments that may contain stale data
-    for (size_t i = 0; i < num_defs; ++i) {
-        uint8_t* iface_start = base + data_offsets[i];
-        uint32_t rec_size = record_sizes[i];
-        for (uint32_t slot = 0; slot < defs[i].max_records; ++slot) {
-            auto* rh = reinterpret_cast<RecordHeader*>(iface_start + slot * static_cast<uint64_t>(rec_size));
-            rh->tx_timestamp_ns = 0;
-            rh->sync = 0;
-            rh->record_counter = 0;
-            rh->padding[0] = 0;
-            rh->padding[1] = 0;
-            rh->padding[2] = 0;
-        }
-    }
-
-    return true;
-}
-
-bool ShmManager::Attach(const char* name) {
-    auto shm = SharedMemory::Open(name);
-    if (!shm) {
-        return false;
-    }
-    shm_ = std::move(shm);
-    total_size_ = shm_->size();
-
-    auto* gh = GetGlobalHeader();
-    if (!gh || gh->magic != kMagic || gh->version != kVersion) {
-        shm_.reset();
-        total_size_ = 0;
-        return false;
-    }
-    return true;
-}
-
-GlobalHeader* ShmManager::GetGlobalHeader() const {
-    if (!shm_) return nullptr;
-    return reinterpret_cast<GlobalHeader*>(shm_->data());
-}
-
-InterfaceMetadata* ShmManager::GetMetadataArray() const {
-    auto* gh = GetGlobalHeader();
-    if (!gh) return nullptr;
-    return reinterpret_cast<InterfaceMetadata*>(
-        static_cast<uint8_t*>(shm_->data()) + gh->metadata_offset);
-}
-
-InterfaceMetadata* ShmManager::FindInterface(const char* name) const {
-    auto* gh = GetGlobalHeader();
-    if (!gh) return nullptr;
-    auto* meta = GetMetadataArray();
-    if (!meta) return nullptr;
-    for (uint32_t i = 0; i < gh->num_interfaces; ++i) {
-        if (std::strcmp(meta[i].name, name) == 0) {
-            return &meta[i];
-        }
-    }
-    return nullptr;
+// ---------------------------------------------------------------
+// Destructor
+// ---------------------------------------------------------------
+ShmRegion::~ShmRegion() {
+    release();
 }
 
 } // namespace lpipe

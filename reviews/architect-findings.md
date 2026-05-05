@@ -1,332 +1,193 @@
-# lpipe Implementation Plan — Architecture Review Findings
+# LPIPE Architecture & Implementation Plan Review
 
-## Summary
-
-The implementation plan is **well-structured, thorough, and mostly correct**. The three-iteration breakdown is logical, dependencies are clear, and the testing strategy is adequate for the stated assumptions. However, several correctness issues need attention before coding begins — particularly the `RecordHeader` layout bug, the integration test race condition, and the lack of corruption recovery in the circular buffer.
-
----
-
-## Critical Issues (Block Implementation)
-
-### 1. `RecordHeader` layout will NOT be 16 bytes (`include/lpipe/common.hpp`, Iteration 1, lines 54–61)
-
-**Problem:** The field order produces a 24-byte struct on x86_64, not 16 bytes. The `static_assert` will fail at compile time.
-
-```cpp
-struct alignas(8) RecordHeader {
-    uint32_t sync;               // offset 0  (4 bytes)
-    uint64_t tx_timestamp_ns;    // offset 8  (4 bytes padding + 8 bytes = 12 → actually 8 from aligned offset)
-    uint8_t  record_counter;     // offset 16
-    uint8_t  padding[3];         // offset 17
-};
-// Total: 20 bytes → padded to 24 (alignas(8))
-```
-
-On x86_64/Linux, `uint64_t` requires 8-byte alignment. After a 4-byte `uint32_t`, the compiler inserts 4 bytes of padding before the `uint64_t`. So `tx_timestamp_ns` lands at offset 8, not 4. The struct ends up at 24 bytes (20 + 4 trailing padding to satisfy `alignas(8)`).
-
-**Fix:** Reorder fields to avoid internal padding. The natural layout for 16 bytes is:
-
-```cpp
-struct alignas(8) RecordHeader {
-    uint64_t tx_timestamp_ns;    // offset 0  (8 bytes)
-    uint32_t sync;               // offset 8  (4 bytes)
-    uint8_t  record_counter;     // offset 12 (1 byte)
-    uint8_t  padding[3];         // offset 13 (3 bytes)
-};
-// Total: 16 bytes ✓ — no internal or trailing padding needed
-```
-
-**Impact:** Every use of `sizeof(RecordHeader)` (which is hard-coded as 16 in `InterfaceMetadata`, layout calculations, `CircularBuffer::Init`, and all slot-address arithmetic) depends on this being exactly 16 bytes. This is the single-most important correctness property of the entire shared memory layout. Fix it now.
+**Date:** 2026-05-04
+**Reviewer:** Code Review Agent
+**Artifacts Reviewed:** `ideas.md`, `architecture.md`, `implementation-plan.md`
 
 ---
 
-### 2. Integration test has a race condition — child may call `InitializeReceiver` before parent finishes `InitializeSender` (`tests/integration_test.cpp`, Iteration 3)
+## Executive Summary
 
-**Problem:** In both `integration_vehicle_state` and `integration_diagnostics`, the test flow is:
+The lpipe design is conceptually sound for a lock-free, single-producer/single-consumer shared-memory IPC library. The JSON-driven code generation approach, the POSIX shared-memory abstraction, and the CMake build structure are all reasonable. However, several **critical** flaws in the synchronization protocol, the circular-buffer state management, and the shared-memory lifecycle make the design unimplementable as-written without major revisions. There are also **major** gaps in cross-process safety (lock-free guarantees, layout validation, fd hygiene) and edge-case handling (sender crashes, counter resets, blocking API error reporting).
 
-1. `SharedMemory::Unlink(kShmName)` (parent)
-2. `fork()`
-3. Child calls `ctx.InitializeReceiver(kShmName)` — which calls `SharedMemory::Open`
-4. Parent calls `ctx.InitializeSender(kShmName, ...)` — which calls `SharedMemory::Create`
-
-These run concurrently. If the child reaches step 3 before the parent completes step 4, `SharedMemory::Open` fails because the shared memory segment does not exist yet. `InitializeReceiver` returns `false`, the child writes result `1` to the pipe, and `_exit(1)`. The parent's `ASSERT_EQ(child_result, 0u)` then fails — an intermittent, non-deterministic test failure.
-
-**Fix:** Add pipe-based handshake before fork. The parent should:
-1. Create shared memory
-2. Then fork
-3. Signal child via pipe that init is done
-4. Child waits for signal, then attaches
-
-Alternatively, initialize shared memory entirely before `fork()` so the child inherits the mapping. Both approaches work. The plan already notes at line 204 of Iteration 3:
-
-> The sender initializes shared memory before forking.
-
-— but the code sketch does NOT implement this ordering. The `InitializeSender` call appears inside the `else` branch *after* fork, making it concurrent with the child's `InitializeReceiver`. Move `InitializeSender` (and the pipe creation) to before `fork()`.
+**Overall verdict:** The design needs significant revision before implementation should proceed. Iteration 1 in particular contains correctness bugs that would block all subsequent work.
 
 ---
 
-### 3. `CircularBuffer::Read` on corruption leaves the slot in "ready" state — deadlocks the buffer (`src/circular_buffer.cpp`, Iteration 1)
+## Critical Findings
 
-**Problem:** In `TryRead` (lines 319–332), when the record counter does not match the expected value:
+### 1. Counter initialization mismatch — first `try_pop` always fails with `CounterMismatch`
+- **Severity:** Critical
+- **Location:** `implementation-plan.md` Step 1.5 (lines ~133, 155–158); `architecture.md` §7.1 (line ~380)
+- **Issue:** `TypedCircularBuffer` initializes `expected_counter_ = 0` on the receiver side, but the sender initializes `last_counter_ = 0` and increments it *before* writing the first record, so the first record has `record_counter == 1`. The receiver therefore sees `1 != 0` and returns `Error::CounterMismatch` on every first read.
+- **Fix:** Initialize `expected_counter_ = 1` on the receiver, OR initialize `last_counter_ = 255` on the sender so the first written counter is `0`. Document the invariant explicitly.
 
-```
-If counter != expected, return Error::Corrupted.
-```
+### 2. `TypedCircularBuffer` counter state is per-object — breaks if buffer handles are created on demand
+- **Severity:** Critical
+- **Location:** `implementation-plan.md` Step 4.1 (lines ~569–570); `architecture.md` §7.1 (lines ~378–379)
+- **Issue:** `last_counter_` and `expected_counter_` are non-static members of `TypedCircularBuffer`. The implementation plan explicitly states that `Sender::get_buffer` can return `TypedCircularBuffer` **by value** because it is "lightweight." Every call therefore creates a fresh buffer object with `last_counter_ == 0` and `expected_counter_ == 0`, resetting the sequence. Every write would have `record_counter == 1`, and every read would expect `0` (or `1` after fix #1), defeating the integrity check entirely.
+- **Fix:** Either (a) make `TypedCircularBuffer` non-copyable and store persistent instances inside `Sender`/`Receiver`, or (b) move `last_counter_`/`expected_counter_` out of the buffer object and into `Sender`/`Receiver` state (e.g. an array indexed by interface), passing them by reference to `try_push`/`try_pop`.
 
-The function returns immediately **without** calling `sync::MarkEmpty(&header->sync)`. The slot stays in state 2 (ready). On the next call to `Read`/`TryRead`, the same slot is checked again, the same counter mismatch is detected, and `Error::Corrupted` is returned again. The buffer is effectively stuck forever.
+### 3. `std::atomic<uint8_t>` in shared memory is not guaranteed lock-free — cross-process atomics may silently fail
+- **Severity:** Critical
+- **Location:** `architecture.md` §6.1 (lines ~291–296); `implementation-plan.md` Step 1.3 (lines ~69–74); `architecture.md` §15 Assumption 3 (line ~759)
+- **Issue:** The design places `std::atomic<uint8_t>` inside `RecordHeader` in shared memory and relies on it for synchronization. The C++ standard does **not** guarantee that `std::atomic<uint8_t>` is lock-free. On platforms where it is not, the implementation typically uses a private hash table of spinlocks. Two processes accessing the same byte in shared memory would acquire *different* locks in their respective private memories, resulting in data races and undefined behavior.
+- **Fix:** Add `static_assert(std::atomic<uint8_t>::is_always_lock_free, "...")` in `common.hpp`. If the assertion fails, the build must abort. Document that lpipe requires a lock-free `uint8_t` atomic (true for x86-64 and ARMv8, but not universally). Alternatively, replace the per-slot `ready_flag` with a memory-fence-only protocol (see Major Finding #9) and eliminate the `uint8_t` atomic entirely.
 
-**Fix:** After detecting corruption, the receiver should mark the slot as empty and advance `read_index_` anyway — optionally logging the corruption. A separate `Skip()` method is also reasonable, but at minimum, `Read` should not leave the buffer in an unrecoverable state. Suggested behavior:
+### 4. Sender restart zeros entire shared memory, destroying unread data and confusing a live receiver
+- **Severity:** Critical
+- **Location:** `implementation-plan.md` Step 1.4 (lines ~118–119); Step 4.1 (line ~562)
+- **Issue:** `ShmRegion::Mode::Create` falls back from `O_EXCL` to `O_RDWR` when the segment already exists (e.g. after a crashed sender). The `Sender` constructor then `memset`s the entire region to zero. If a receiver is still running, it sees `write_index` and `read_index` abruptly reset to 0, while its local `expected_counter_` is stale. This causes the receiver to miscompute buffer state, re-read old slots, or report counter mismatches.
+- **Fix:** Distinguish **creation** (new segment) from **resumption** (stale segment). On creation, zero and initialize. On resumption, do **not** zero; instead, detect that indices are already present and re-initialize only the sender-side state. Alternatively, refuse to create if a receiver is still attached (impossible to detect with POSIX shm alone without a heartbeat mechanism), and document that users must manually clean up stale `/dev/shm/lpipe_*` after a crash.
 
-```cpp
-// In TryRead, after corruption detection:
-if (counter != expected) {
-    sync::MarkEmpty(&header->sync);  // un-stick the slot
-    read_index_ = (read_index_ + 1) % max_records_;
-    // still return Error::Corrupted to signal data loss
-    return Error::Corrupted;
-}
-```
+### 5. No enforcement of sender/receiver roles — two senders can corrupt the same buffer
+- **Severity:** Critical
+- **Location:** `implementation-plan.md` Step 1.4 (lines ~118–119); `architecture.md` §15 Assumption 1 (line ~757)
+- **Issue:** The ideas.md explicitly states: "a process needs to claim whether it is a sender or a receiver." The architecture does not implement any claim mechanism. Because `ShmRegion::Create` falls back to `O_RDWR` on `EEXIST`, a second sender process can open an existing segment and start writing. The SPSC protocol assumes exactly one writer; two writers will race on `write_index` and `ready_flag`, corrupting records.
+- **Fix:** Remove the `EEXIST` fallback in `Mode::Create`. If the segment exists, creation should fail. Provide a separate `Mode::Recreate` or a standalone cleanup utility for operators to use after a crash. In the `Sender` constructor, write a process-identifying token (e.g. PID + timestamp) into the `ShmHeader` and have the `Receiver` verify it, at least allowing manual detection of multiple senders.
 
-This matches the stated design philosophy: the 8-bit counter is a "data loss" signal, not a fatal error. The system should continue operating.
+### 6. `ShmRegion` class cannot call `shm_unlink` because it does not store the shared-memory name
+- **Severity:** Critical
+- **Location:** `implementation-plan.md` Step 1.4 (lines ~122–125); `include/lpipe/shm.hpp` declaration (lines ~86–115)
+- **Issue:** The `ShmRegion` class declaration contains `data_`, `size_`, `fd_`, and `owner_`, but no `name_` member. The implementation plan's destructor logic explicitly says: "If `owner_`: `shm_unlink(name_)`". Without storing the name, this is impossible to implement as designed.
+- **Fix:** Add a `char name_[NAME_MAX + 1]` (or `std::string`) member to `ShmRegion` and copy the name in the constructor.
 
----
-
-## Major Issues (Should Fix)
-
-### 4. `SharedMemory::Open` two-step mmap is underspecified (`src/shm.cpp`, Iteration 1)
-
-**Problem:** The plan says:
-
-> Must read the GlobalHeader from the mapped memory to determine actual size (do NOT trust a size argument).
-
-But the implementation sketch shows a single `mmap` call. You cannot `mmap` the full region before knowing the size, and you cannot read `GlobalHeader` without first mapping something. The practical approach requires:
-
-1. `shm_open` → fd
-2. `mmap(nullptr, page_size, ...)` — temporary peek mapping
-3. Read `GlobalHeader.total_size` from the peek mapping
-4. `munmap` the peek mapping
-5. `mmap(nullptr, total_size, ...)` — real mapping
-
-**Fix:** Document this two-step approach explicitly in the task description. This is not a trivial implementation detail — getting it wrong means the receiver can't attach correctly.
-
----
-
-### 5. Layout initialization does not zero-initialize record headers (`ShmManager::Initialize`, Iteration 1, Task 1.2)
-
-**Problem:** The layout algorithm computes offsets and writes metadata, but never explicitly zeroes the `sync` field of each record slot. POSIX `shm_open` with `O_CREAT` zero-fills the initial segment (because `ftruncate` extends with zeros). However, if the shared memory is reused (e.g., after a process crash without `Unlink`), stale state values (1=writing or 2=ready) could remain from the previous session.
-
-**Fix:** After writing metadata, the `Initialize` function should explicitly zero out all record headers in the data regions. This is a simple `std::memset` loop over each interface's data region clearing the first `sizeof(RecordHeader)` bytes of each slot. Alternatively, document this as a precondition: `Initialize` must be called only after `Unlink` has been called on a fresh segment. The latter is simpler and matches the test patterns, but the former is safer for production use.
+### 7. Blocking `pop()` has `void` return type but `try_pop()` can fail with unrecoverable errors
+- **Severity:** Critical
+- **Location:** `architecture.md` §7.1 (lines ~363–365); `implementation-plan.md` Step 1.5 (lines ~162–163)
+- **Issue:** `pop(T& data)` is declared `void` and is supposed to block until success. The implementation plan says it loops calling `try_pop` and yields on `BufferEmpty`. However, `try_pop` can also return `Error::NotReady` (sender crashed mid-write) or `Error::CounterMismatch` (data corruption or sender restart). The blocking API has no way to report these errors. It cannot spin forever on `NotReady` because the sender may be dead.
+- **Fix:** Change `pop()` to return `Error` (or throw `std::runtime_error` for unrecoverable errors). Document that `pop()` returns `CounterMismatch` or `NotReady` after a bounded spin period. Alternatively, add a `pop(T& data, std::chrono::milliseconds timeout)` overload.
 
 ---
 
-### 6. Counter wrapping (256-record boundary) is not tested (`tests/test_circular_buffer.cpp`, Iteration 1)
+## Major Findings
 
-**Problem:** The `wrap_around_and_counter` test sends 10 records and checks counters 0–9. This exercises buffer-index wrap-around (4-slot buffer) but does NOT exercise counter wrap-around (8-bit counter rolls from 255 to 0). The 256-record boundary is a known design limitation (Assumption #2 in implementation-plan.md), yet no test validates the behavior when it occurs.
+### 8. Receiver does not validate `InterfaceDesc` entries against generated expectations
+- **Severity:** Major
+- **Location:** `architecture.md` §4 (lines ~99–141); `implementation-plan.md` Step 4.2 (lines ~575–579)
+- **Issue:** The `Receiver` constructor validates the `ShmHeader` magic and version, but then blindly trusts the `InterfaceDesc` table stored in shared memory by the sender. If the sender was built with a different JSON config (different record sizes, different interface names, or a different number of interfaces), the receiver will compute out-of-bounds pointers or read data with the wrong type/stride, leading to memory corruption or crashes.
+- **Fix:** After reading each `InterfaceDesc` from shared memory, compare `name`, `max_records`, and `record_size` against the corresponding generated `kInterfaceDef_*` constants. Throw `std::runtime_error` on any mismatch.
 
-**Fix:** Add a test that sends 260+ records and reads them back, verifying the counter sequence is `0, 1, ..., 255, 0, 1, 2, ...` and that the consecutive-counter logic handles the wrap correctly. This is important because the `(last_read_counter_ + 1) & 0xFF` comparison is the only integrity check.
+### 9. Per-slot `ready_flag` is redundant with monotonic indices and introduces spurious `NotReady` failures
+- **Severity:** Major
+- **Location:** `architecture.md` §5.2–5.3 (lines ~183–218); `architecture.md` §5.1 (lines ~171–179)
+- **Issue:** A correct SPSC ring buffer needs only two monotonic atomic indices. The `ready_flag` per slot adds no additional synchronization power:
+  - The receiver learns a slot is available from `write_index > read_index`.
+  - The sender learns a slot is free from `write_index - read_index < max_records`.
+  - The `ready_flag` can only be `1` when `write_index` has already been incremented (sequenced-after in the same thread), so any reader that sees the new `write_index` is guaranteed by the C++ memory model to see `ready_flag == 1`.
+  Conversely, if the sender is preempted between `ready_flag.store(0)` and `ready_flag.store(1)`, the reader sees `write_index` advanced, reads the slot, finds `ready_flag == 0`, and spuriously returns `Error::NotReady`.
+- **Fix:** Remove `ready_flag` entirely. Simplify `try_push` to: write data, fence, increment `write_index`. Simplify `try_pop` to: check `write_index`, read data, increment `read_index`. This eliminates `Error::NotReady` and a memory access per slot.
 
----
+### 10. Python-computed struct size may diverge from C++ `sizeof` with no compile-time guard
+- **Severity:** Major
+- **Location:** `implementation-plan.md` Step 3.1 (lines ~405–406); Step 3.2 (lines ~431–439); `architecture.md` §9.2 (lines ~497–502)
+- **Issue:** The Python generator computes struct layout manually (`compute_struct_layout`) and emits `record_size = sizeof(RecordHeader) + sizeof(${struct_name})` into `InterfaceDef`. If the C++ compiler's padding rules ever differ from Python's (e.g. on an unusual ABI, or if future types with larger alignment are added), the `Sender` will lay out memory using the wrong stride, and the `Receiver` will read misaligned or wrong-offset data. There is no `static_assert(sizeof(${struct_name}) == ${python_computed_size})` in the generated code.
+- **Fix:** Emit a `static_assert(sizeof(${struct_name}) == ${python_size})` in every generated per-interface header. If the assertion fails, the build breaks immediately, preventing silent layout mismatches.
 
-### 7. Both integration sub-tests use the same shared memory layout with `lpipe_gen::kInterfaces` (Iteration 3, lines 49–192)
+### 11. Record counter cannot distinguish sender restart from data loss
+- **Severity:** Major
+- **Location:** `architecture.md` §5.3 (lines ~210–212); `architecture.md` §7.2 (lines ~387–389)
+- **Issue:** `last_counter_` is a process-local variable initialized to `0` in every new `TypedCircularBuffer` (or `Sender`) instance. If the sender process restarts (even cleanly), the counter sequence resets to `1`. A running receiver sees the jump as a `CounterMismatch`, even though no records were lost — the sender simply restarted. This erodes the usefulness of the counter as an integrity signal.
+- **Fix:** Store the next expected counter in shared memory (e.g. inside `InterfaceMeta` or `ShmHeader`) so that a restarting sender can resume the sequence. Alternatively, add a `generation` or `session_id` field to `ShmHeader`; a sender restart increments it, and the receiver resets `expected_counter_` when it sees a new generation.
 
-**Problem:** Each sub-test initializes the shared memory with ALL interfaces from the config (`VehicleState` + `Diagnostics`) but only uses one. While this does not cause a bug (each test unlinks before re-creating), it is wasteful and obscures the per-interface independence test. More importantly, it means the layout size is always computed for both interfaces, hiding a potential bug where the layout calculation depends on the order or count of interfaces.
+### 12. `shm_open` lacks `O_CLOEXEC`, leaking file descriptors to child processes
+- **Severity:** Major
+- **Location:** `implementation-plan.md` Step 1.4 (lines ~118–120)
+- **Issue:** The constructor calls `shm_open` without `O_CLOEXEC`. Child processes created via `fork()` (including the integration test and any user application that forks) inherit the shared-memory file descriptor. This prevents `shm_unlink` from actually freeing the backing storage until all inherited fds are closed, causing stale shared-memory leaks.
+- **Fix:** Add `O_CLOEXEC` to all `shm_open` flags. For compatibility with older kernels, also call `fcntl(fd, F_SETFD, FD_CLOEXEC)` immediately after `shm_open`.
 
-**Fix:** Either document that this is intentional (testing multi-interface layout with single-interface usage), or create separate configs for each sub-test to more precisely validate per-interface isolation.
+### 13. `memset` on memory containing `std::atomic` objects is undefined behavior
+- **Severity:** Major
+- **Location:** `implementation-plan.md` Step 4.1 (line ~562)
+- **Issue:** The `Sender` constructor zeros the shared-memory region with `memset(data, 0, size)`. The region contains `std::atomic<uint32_t>` (in `InterfaceMeta`) and `std::atomic<uint8_t>` (in `RecordHeader`). The C++ standard states that accessing an object through a `char` or `unsigned char` pointer is allowed, but modifying an atomic object's storage without using atomic operations or the constructor is technically UB. More practically, `memset` does not establish the happens-before relationships that placement-new or `.store(relaxed)` would.
+- **Fix:** Do not `memset` the whole region. Instead, placement-new `ShmHeader` at offset 0, placement-new each `InterfaceMeta` at its offset, and then explicitly set the atomic indices to 0 with `.store(0, std::memory_order_relaxed)`. The data slots can be zeroed with `memset` because they do not contain atomic objects.
 
----
+### 14. Missing bounds checking on interface index in `Sender::write` / `Receiver::read`
+- **Severity:** Major
+- **Location:** `architecture.md` §4.1 (lines ~534–540); `implementation-plan.md` Step 4.1 (lines ~570–571); Step 4.2 (lines ~581–582)
+- **Issue:** `Sender::write<T>(uint32_t index, const T& data)` and `Receiver::read<T>(uint32_t index, T& data)` dereference `buffers_[index]` without checking `index < count_`. An out-of-bounds index causes undefined behavior.
+- **Fix:** Add `if (index >= count_) throw std::out_of_range("interface index out of bounds");` at the top of both functions.
 
-## Minor Issues (Nice to Have)
-
-### 8. `TypedCircularBuffer` has implicit shallow-copy semantics (`include/lpipe/circular_buffer.hpp`, Iteration 2)
-
-**Problem:** `LpipeContext::OpenTypedBuffer` returns `TypedCircularBuffer<T>` by value. This copies the internal `CircularBuffer` (which holds pointers to shared memory, local indices, and local counters). Two copies of the same `TypedCircularBuffer` would share the same shared memory pointers but have independent indices — a confusing ownership model. If a user captures the return by value and later copies it, subtle bugs could arise.
-
-**Fix:** Either:
-- Delete the copy constructor/assignment on `CircularBuffer` and `TypedCircularBuffer` (move-only), or
-- Document clearly that each `TypedCircularBuffer` instance carries its own reader/writer state and should not be copied
-
----
-
-### 9. `test_generated` and `example_{sender,receiver}` link `Threads::Threads` unnecessarily (CMakeLists.txt, Iteration 2)
-
-**Problem:** Neither `test_generated.cpp` nor the example programs use `std::thread` or `<pthread.h>`. They compile and run fine without linking pthreads. The `Threads::Threads` dependency is only needed for `test_sync` (which uses `std::thread`). Including it everywhere adds an unnecessary link-time dependency.
-
-**Fix:** Only add `Threads::Threads` to targets that actually use threads: `test_sync`.
-
----
-
-### 10. Benchmark pipe reads do not check return values (`tests/benchmark.cpp`, Iteration 3)
-
-**Problem:** In the parent process after `waitpid`:
-
-```cpp
-read(pipefd[0], &child_status, 1);
-read(pipefd[0], &latency_count, sizeof(latency_count));
-// ...
-for (uint64_t i = 0; i < latency_count; ++i) {
-    read(pipefd[0], &latencies[i], sizeof(uint64_t));
-}
-```
-
-None of these calls check the return value. If the child crashes before writing all data, `read` returns 0 (EOF) or -1 (error), `latency_count` stays 0, and the loop at line 328 reads zero iterations — silently producing no latency data. The later `if (latency_count == 0)` check catches some cases, but a partial write (e.g., child wrote status but crashed before writing count) could produce garbage `latency_count` values.
-
-**Fix:** Check the return value of every `read` call. Assert that `read` returns the expected number of bytes.
-
----
-
-### 11. No `Skip()` method on `CircularBuffer` for error recovery (`include/lpipe/circular_buffer.hpp`, Iteration 1)
-
-**Problem:** Even if Issue #3 (corruption deadlock) is fixed by auto-skipping in `Read`, there is no user-facing way to skip a problematic slot. If the user wants to implement custom error handling (e.g., log and continue), they have no API for it.
-
-**Fix:** Consider adding a `Skip()` method:
-
-```cpp
-Error Skip() {
-    // Marks current slot empty and advances read_index_
-    uint8_t* slot = data_ + read_index_ * record_size_;
-    auto* header = reinterpret_cast<RecordHeader*>(slot);
-    sync::MarkEmpty(&header->sync);
-    read_index_ = (read_index_ + 1) % max_records_;
-    return Error::Ok;
-}
-```
-
-This is optional but would complete the error-recovery story.
+### 15. Integration test can hang indefinitely if child process crashes or deadlocks
+- **Severity:** Major
+- **Location:** `implementation-plan.md` Step 4.4 (lines ~588–598)
+- **Issue:** `test_integration.cpp` forks a child and then calls `waitpid()` without a timeout. If the child segfaults, gets killed by a signal, or enters an infinite loop, the parent test process hangs forever. This makes CI unreliable.
+- **Fix:** Use `waitpid(pid, &status, WNOHANG)` in a loop with a timeout (e.g. 10 seconds), or use a self-pipe / alarm to abort the test if the child does not respond. Alternatively, run the sender and receiver as separate test executables communicating through a known shm name, avoiding `fork()` entirely.
 
 ---
 
-### 12. `validate.py` API is not explicitly specified (`scripts/validate.py`, Iteration 1)
+## Minor Findings & Suggestions
 
-**Problem:** The plan describes CLI behavior (`python3 scripts/validate.py <path>`) and validation rules, but `test_validate.py` imports `validate.validate_config(path)`. The plan does not specify what `validate_config` returns on success (`None`? `True`?) or failure (`ValueError`? return value?). The test assumes `self.assertIsNone(validate.validate_config(path))` for success and `with self.assertRaises(ValueError)` for failure.
+### 16. Inconsistent `_reserved` sizes between layout diagram and C++ code
+- **Severity:** Minor
+- **Location:** `architecture.md` §4 layout diagram (lines ~107, ~115) vs. §6.1 code (lines ~277, ~287)
+- **Issue:** The layout diagram shows `ShmHeader._reserved[40]` and `InterfaceDesc._reserved[36]`, but the C++ struct definitions use `_reserved[44]` and `_reserved[40]` respectively. Both versions result in the correct total size due to compiler padding, but the inconsistency is confusing.
+- **Fix:** Update the layout diagram to match the code exactly (`[44]` and `[40]`).
 
-**Fix:** Add an explicit API description to Task 1.5:
+### 17. `tests/test_sync.cpp` listed in directory tree but not in implementation plan
+- **Severity:** Minor
+- **Location:** `architecture.md` §13 (line ~730)
+- **Issue:** The directory tree includes `tests/test_sync.cpp`, but no iteration creates it. The implementation plan creates `test_circular_buffer.cpp` and `test_integration.cpp` instead.
+- **Fix:** Remove `test_sync.cpp` from the directory tree or add it to Iteration 1/4 with a clear scope.
 
-```python
-def validate_config(path: str) -> None:
-    """Validate the config at path. Returns None on success, raises ValueError on failure."""
-```
+### 18. No upper bound on `bytes` attribute size in JSON validation
+- **Severity:** Minor
+- **Location:** `architecture.md` §8.2 (lines ~427–440); `implementation-plan.md` Step 2.2 (lines ~247–251)
+- **Issue:** A JSON config with `"type": "bytes", "size": 1000000000` passes validation but creates a 1 GB record, likely exhausting system resources.
+- **Fix:** Add a maximum `bytes` size to validation (e.g. 64 KB or 1 MB, documented as a design limit).
 
----
+### 19. `Sender` constructor recomputes total size instead of using `kTotalShmSize`
+- **Severity:** Minor
+- **Location:** `implementation-plan.md` Step 4.1 (line ~560)
+- **Issue:** The `Sender` can compute total size from `interface_defs`, but the Python generator already emits `kTotalShmSize`. Recomputing in C++ risks subtle mismatches if the layout algorithm ever diverges.
+- **Fix:** Pass `kTotalShmSize` as an additional parameter to the `Sender` constructor, or at least `static_assert` that the C++ recomputation equals the generated constant.
 
-## Feasibility Assessment
+### 20. Interface name length not validated against null-termination requirement
+- **Severity:** Minor
+- **Location:** `architecture.md` §8.2 (lines ~432); `implementation-plan.md` Step 2.2 (lines ~251)
+- **Issue:** `InterfaceDesc.name` is a 64-byte char array. A 64-character interface name would fill the array with no null terminator. C++ code using `strcmp` or `std::string(name)` on such a descriptor would read out of bounds.
+- **Fix:** Validate that interface names are at most 63 characters (or 63 bytes in UTF-8). Ensure the Python generator and C++ writer always null-terminate.
 
-### Shared Memory Layout & Alignment
+### 21. Missing `NAME_MAX` validation for shared-memory name
+- **Severity:** Minor
+- **Location:** `implementation-plan.md` Step 5.4 (line ~691)
+- **Issue:** Hardening is deferred to Iteration 5, but a shared-memory name longer than 255 characters will cause `shm_open` to fail at runtime. This should be caught early in `ShmRegion` construction.
+- **Fix:** Add a length check in `ShmRegion(const char* name, ...)` and throw `std::invalid_argument` if the name exceeds `NAME_MAX`.
 
-The layout algorithm is **sound** with the `RecordHeader` fix applied. The 64-byte alignment between interfaces prevents false sharing. One concern: `InterfaceMetadata` is 88 bytes — if there are many interfaces, the metadata region could span multiple cache lines. The first interface's metadata could share a cache line with the last interface's metadata. This is acceptable since metadata is read-only after initialization.
+### 22. CMake links `-lrt` unnecessarily on modern glibc
+- **Severity:** Minor
+- **Location:** `architecture.md` §10.2 (line ~622); `implementation-plan.md` Step 1.1 (line ~49)
+- **Issue:** Since glibc 2.17, `shm_open` lives in `libc.so`; `-lrt` is a no-op on modern systems and can cause a link error on systems that don't have a separate `librt`.
+- **Fix:** Use CMake's `check_library_exists(rt shm_open ...)` to conditionally link `rt` only when needed.
 
-### Synchronization Correctness
+### 23. No compile-time check that `std::atomic<uint32_t>` is lock-free
+- **Severity:** Minor
+- **Location:** `architecture.md` §15 Assumption 3 (line ~759)
+- **Issue:** The design assumes `std::atomic<uint32_t>` is lock-free. It is true for x86-64 and ARMv8, but the code does not assert it.
+- **Fix:** Add `static_assert(std::atomic<uint32_t>::is_always_lock_free, "...")` alongside the `uint8_t` check in `common.hpp`.
 
-The per-slot state machine (empty → writing → ready → empty) is **correct** for a single-sender, single-receiver model. Key points:
-- `__ATOMIC_SEQ_CST` for the state transitions ensures the sender's data writes are visible to the receiver before the "ready" flag
-- `__ATOMIC_RELEASE` for `MarkReady` pairs with `__ATOMIC_ACQUIRE` in `IsReady` — this is the correct release/acquire pair for the data dependency
-- The `WaitUntilEmptyAndLock` function correctly uses CAS (`__atomic_compare_exchange_n`) to atomically transition from 0→1, preventing a race where two threads both see empty and both try to write
+### 24. `ready_flag` store-to-load latency on ARM
+- **Severity:** Minor
+- **Location:** `architecture.md` §5.2 (lines ~189–196)
+- **Issue:** The write protocol performs two release stores to `ready_flag` (0 then 1) plus a release store to `write_index`. On ARM, each release store requires a `dmb ish` or store-release instruction. Removing `ready_flag` (Major Finding #9) would eliminate two of these fences per write, improving latency.
+- **Fix:** Address via Major Finding #9.
 
-**Potential concern:** `MarkWriting` uses `__ATOMIC_SEQ_CST` (line 250) while `MarkReady` uses `__ATOMIC_RELEASE`. This is inconsistent — since the state machine guarantees only one writer per slot, the stronger ordering for `MarkWriting` is unnecessary. `__ATOMIC_RELEASE` would suffice. However, the stronger ordering does not cause *incorrectness*, only a tiny performance penalty. This is acceptable.
-
-### Circular Buffer Correctness
-
-The circular buffer algorithm is **sound** under the single-sender/single-receiver assumption. The key invariant — `write_index_` and `read_index_` are local to each process and never collide — is maintained correctly:
-- Sender advances `write_index_` after completing the write
-- Receiver advances `read_index_` after completing the read
-- Backpressure: sender waits for slot to be "empty" before writing; if the receiver is slow, the sender spins
-
-**Edge case verified:** When the buffer is full (all slots ready), `WaitUntilEmptyAndLock` spins until the receiver marks a slot empty. The sender cannot overtake the receiver because it must wait for a slot to become empty.
-
-### Code Generation
-
-The Python generator is straightforward: JSON → template substitution → C++ headers. The `string.Template` approach is appropriate. The naming conversions (snake_case → PascalCase, SCREAMING_SNAKE_CASE) are correct.
-
-**One nuance:** The generated `VehicleState` struct has implicit padding between `gear` and `rpm` (3 bytes). The test at line 422 of Iteration 2 asserts `sizeof(VehicleState) == 16`, which is correct on x86_64. However, this size is platform-dependent (depends on compiler padding rules). The plan acknowledges this by using `alignof` and `sizeof` from the generated code in `InterfaceDef`. This is fine as long as both sender and receiver compile with the same ABI (same compiler, same platform), which is guaranteed by Assumption #3.
-
-### CMake Configuration
-
-The CMake setup is **correct and idiomatic**. Key observations:
-- `add_custom_command` + `add_custom_target` pattern for code generation ✓
-- `DEPENDS` correctly lists all inputs to the generator ✓
-- Generated headers are in `CMAKE_CURRENT_BINARY_DIR` (out-of-source build) ✓
-- `find_package(Python3 3.10 REQUIRED)` ✓
-- `ctest` integration for all tests ✓
-
-**One concern:** The `add_custom_command` produces only `lpipe_gen_all.hpp` and `lpipe_gen_layout.hpp` as OUTPUTS, but the generator also produces `lpipe_gen_vehicle_state.hpp` and `lpipe_gen_diagnostics.hpp`. These per-interface files should also be listed as OUTPUTS so CMake knows about them. If the generator fails after writing some files, CMake won't know about the partial outputs. However, since the master include and layout are listed, and they depend on all per-interface files via `#include`, this is acceptable. Listing all outputs would be more correct but requires dynamically computing the file list (hard in CMake without `file(GLOB)`).
-
----
-
-## Testing Coverage Analysis
-
-| Scenario | Covered? | Where |
-|----------|----------|-------|
-| Create shared memory | ✓ | `test_shm::create_open_unlink` |
-| Open existing shared memory | ✓ | `test_shm::create_open_unlink` |
-| Duplicate create rejected | ✓ | `test_shm::create_open_unlink` |
-| Unlink and re-open fails | ✓ | `test_shm::create_open_unlink` |
-| Multi-interface layout | ✓ | `test_shm::manager_layout` |
-| Spinlock single-thread | ✓ | `test_sync::spinlock_basic` |
-| Spinlock multi-thread | ✓ | `test_sync::spinlock_threaded` |
-| Record state machine transitions | ✓ | `test_sync::record_state_machine` |
-| Write/read single record | ✓ | `test_circular_buffer::write_read_single` |
-| Buffer index wrap-around | ✓ | `test_circular_buffer::wrap_around_and_counter` |
-| Backpressure on full buffer | ✓ | `test_circular_buffer::backpressure_full_buffer` |
-| Counter corruption detection | ✓ | `test_circular_buffer::corruption_detection` |
-| Valid JSON config | ✓ | `test_validate.py::test_valid_minimal` |
-| Empty fields rejected | ✓ | `test_validate.py::test_empty_fields` |
-| Unsupported type rejected | ✓ | `test_validate.py::test_unsupported_type` |
-| Invalid max_records rejected | ✓ | `test_validate.py::test_invalid_max_records_zero` |
-| Duplicate names rejected | ✓ | `test_validate.py::test_duplicate_interface_names` |
-| Bytes without size rejected | ✓ | `test_validate.py::test_bytes_without_size` |
-| Generated struct compilation | ✓ | `test_generated::generated_struct_size` |
-| Typed write/read | ✓ | `test_generated::generated_write_read` |
-| Bytes field read/write | ✓ | `test_generated::generated_diagnostics_bytes` |
-| Multi-process integration | ✓ | `integration_test` (both sub-tests) |
-| Latency/throughput benchmark | ✓ | `benchmark` |
-| Counter wrap-around (256+) | ✗ | **Missing** |
-| TryRead on empty buffer | ✗ | **Missing** |
-| Open non-existent shm | ✗ | **Missing** |
-| Attach with wrong magic/version | ✗ | **Missing** |
-| Backpressure under concurrent load | ✗ | **Missing** |
-| Buffer init with invalid args | ✗ | **Missing** |
-| Skip/reset after corruption | ✗ | **Missing** |
+### 25. `Sender::get_buffer` return type inconsistency between architecture and implementation plan
+- **Severity:** Minor
+- **Location:** `architecture.md` §4.1 (line ~536) returns `TypedCircularBuffer<T>*`; `implementation-plan.md` Step 4.1 (line ~569) says returning by value is fine.
+- **Issue:** The architecture shows a pointer return, which would allow persistent buffer objects. The implementation plan contradicts this.
+- **Fix:** Align the documents. If returning by value, ensure counter state is externalized (see Critical Finding #2).
 
 ---
 
-## Requirements Traceability (ideas.md → Plan)
+## Iteration-Specific Risk Assessment
 
-| ideas.md Requirement | Implementation Plan Coverage |
-|---|---|
-| Shared memory mechanism | ✓ `SharedMemory` + `ShmManager` |
-| Process-to-process comm | ✓ via POSIX `shm_open`/`mmap` |
-| Multiple interfaces | ✓ JSON config → multiple `InterfaceMetadata` entries |
-| Same data structure per interface | ✓ Generated struct per interface |
-| User-defined + framework fields | ✓ `RecordHeader` (16 bytes) prepended to user struct |
-| Record counter 0–255 auto-increment | ✓ `record_counter` field, auto-incremented in `Write` |
-| JSON configuration | ✓ `examples/config.json` schema |
-| Single shared memory area | ✓ Sequential layout with `GlobalHeader` + metadata + data |
-| Auto-calculated size | ✓ `CalculateLayout` algorithm |
-| Sender/receiver roles | ✓ `InitializeSender` vs `InitializeReceiver` |
-| Circular buffer | ✓ `CircularBuffer` with `write_index_`/`read_index_` |
-| Common block | ✓ `include/lpipe/common.hpp` |
-| Template block | ✓ `templates/interface.hpp.in` |
-| Python validation | ✓ `scripts/validate.py` |
-| Python code generation | ✓ `scripts/lpipe_gen.py` |
-| CMake build system | ✓ `CMakeLists.txt` |
-| GCC / C++17 / CMake 3.25+ / Python 3.10+ | ✓ All specified |
-| Speed | ✓ Lock-free per-slot sync, 64-byte alignment, `__atomic` builtins |
-| No external dependencies | ✓ C++17 stdlib + POSIX + Python stdlib only |
+| Iteration | Risk Level | Blocking Issues |
+|-----------|-----------|-----------------|
+| **1** | **High** | Critical Findings #1, #2, #3, #6 make the core primitives incorrect or unimplementable. Major #12, #13 are also present. |
+| **2** | Low | No critical blockers. Minor #18, #20 can be fixed easily. |
+| **3** | Medium | Major #10 (size mismatch) could cause silent corruption. Minor #19 is an API convenience issue. |
+| **4** | **High** | Critical Findings #4, #5, #7 are exposed when sender/receiver classes are built. Major #8, #14, #15 affect integration. |
+| **5** | Low | Hardening items are well-scoped, but they cannot compensate for fundamental design flaws in earlier iterations. |
 
-**100% coverage of ideas.md requirements.** No missing features. The plan explicitly excludes multi-sender/multi-receiver (Assumption #1) and the 256-record detection gap (Assumption #2), both of which are reasonable scope decisions.
-
----
-
-## Recommended Action Items (Priority Order)
-
-1. **Fix `RecordHeader` field order** so `sizeof(RecordHeader) == 16` actually holds.
-2. **Fix the integration test race condition** by moving `InitializeSender` before `fork()` and adding pipe-based handshake.
-3. **Fix corruption handling** in `CircularBuffer::TryRead` — mark slot empty and advance even on corruption, to prevent deadlock.
-4. **Add counter wrap-around test** (260+ messages) to `test_circular_buffer.cpp`.
-5. **Specify the two-step mmap** for `SharedMemory::Open` in the task description.
-6. **Add zero-initialization of record headers** to `ShmManager::Initialize` (or document it as a precondition).
-7. **Check `read()` return values** in the benchmark.
-8. Consider deleting copy constructors on `CircularBuffer` and `TypedCircularBuffer`.
-
----
-
-*Review performed on the implementation plan: `implementation-plan.md`, `iteration-1.md`, `iteration-2.md`, `iteration-3.md`, against requirements in `ideas.md`.*
+**Recommendation:** Pause before Iteration 1 and resolve Critical Findings #1–#7 and Major Findings #8–#11. Once the core protocol is corrected, the remaining iterations can proceed with low risk.
