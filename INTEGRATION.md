@@ -1,4 +1,4 @@
-# Integrating lpipe into Your Application
+# Integrating lpipe into Your Application (v2)
 
 This guide shows how to integrate lpipe into a C++ application using a git submodule.
 
@@ -18,7 +18,7 @@ your-app/
 ├── src/
 │   └── main.cpp
 ├── config/
-│   └── my_interfaces.json
+│   └── my_service.json
 └── third_party/
     └── lpipe/
         ├── CMakeLists.txt
@@ -46,11 +46,11 @@ add_subdirectory(third_party/lpipe)
 add_custom_target(generate_my_interfaces ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/my_gen
     COMMAND python3 ${CMAKE_SOURCE_DIR}/third_party/lpipe/scripts/lpipe_gen.py
-            ${CMAKE_SOURCE_DIR}/config/my_interfaces.json
+            ${CMAKE_SOURCE_DIR}/config/my_service.json
             ${CMAKE_BINARY_DIR}/my_gen
     COMMENT "Generating lpipe interface headers..."
     DEPENDS
-        ${CMAKE_SOURCE_DIR}/config/my_interfaces.json
+        ${CMAKE_SOURCE_DIR}/config/my_service.json
         ${CMAKE_SOURCE_DIR}/third_party/lpipe/scripts/lpipe_gen.py
         ${CMAKE_SOURCE_DIR}/third_party/lpipe/scripts/schema.py
         ${CMAKE_SOURCE_DIR}/third_party/lpipe/templates/interface_hpp.tmpl
@@ -67,11 +67,12 @@ add_dependencies(my_app generate_my_interfaces)
 
 ## 3. Define Your Interfaces
 
-Create `config/my_interfaces.json`:
+Create `config/my_service.json`:
 
 ```json
 {
   "version": "1",
+  "name": "my_service",
   "interfaces": [
     {
       "name": "sensor_data",
@@ -94,30 +95,40 @@ Create `config/my_interfaces.json`:
 }
 ```
 
+The `"name"` field becomes the shared memory name: `/lpipe_my_service`.
+
+The code generator produces:
+```
+my_gen/
+├── lpipe_gen_sensor_data.hpp        # sensor_data struct + InterfaceDef
+├── lpipe_gen_control_cmd.hpp        # control_cmd struct + InterfaceDef
+├── lpipe_gen_my_service_layout.hpp  # kAllInterfaceDefs, kTotalShmSize, kShmName, offsets
+└── lpipe_gen_my_service_all.hpp     # Umbrella include
+```
+
 ## 4. Write Application Code
 
-### Process A (sender of sensor_data, receiver of control_cmd)
+### Owner Process (writes all interfaces)
 
 ```cpp
-// src/process_a.cpp
-#include "lpipe_gen_all.hpp"
+// src/owner.cpp
+#include "lpipe_gen_my_service_all.hpp"
 #include "lpipe/endpoint.hpp"
 #include "lpipe/error.hpp"
 
-#include <cstdio>
-#include <thread>
-
 int main() {
-    lpipe::InterfaceConfig configs[] = {
-        { lpipe_gen::kInterfaceDef_sensor_data,  lpipe::Role::Sender   },
-        { lpipe_gen::kInterfaceDef_control_cmd,  lpipe::Role::Receiver },
+    // Build InterfaceDef array — one entry per interface in this config
+    const lpipe::InterfaceDef defs[] = {
+        lpipe_gen_my_service::kInterfaceDef_sensor_data,
+        lpipe_gen_my_service::kInterfaceDef_control_cmd,
     };
 
-    lpipe::Endpoint ep(configs, 2, "/lpipe_myapp");
+    // Owner: creates shm, writes ALL interfaces
+    lpipe::Endpoint ep(defs, 2, lpipe::Role::Owner,
+                        lpipe_gen_my_service::kShmName);
 
-    // Write sensor data
     for (int i = 0; i < 100; i++) {
-        lpipe_gen::sensor_data data{};
+        lpipe_gen_my_service::sensor_data data{};
         data.temperature = 20.0f + (i * 0.1f);
         data.pressure    = 1013.25f;
         data.status      = static_cast<uint8_t>(i % 4);
@@ -134,29 +145,27 @@ int main() {
 }
 ```
 
-### Process B (receiver of sensor_data, sender of control_cmd)
+### Reader Process (reads all interfaces)
 
 ```cpp
-// src/process_b.cpp
-#include "lpipe_gen_all.hpp"
+// src/reader.cpp
+#include "lpipe_gen_my_service_all.hpp"
 #include "lpipe/endpoint.hpp"
 #include "lpipe/error.hpp"
 
-#include <cstdio>
-#include <thread>
-
 int main() {
-    lpipe::InterfaceConfig configs[] = {
-        { lpipe_gen::kInterfaceDef_sensor_data,  lpipe::Role::Receiver },
-        { lpipe_gen::kInterfaceDef_control_cmd,  lpipe::Role::Sender   },
+    const lpipe::InterfaceDef defs[] = {
+        lpipe_gen_my_service::kInterfaceDef_sensor_data,
+        lpipe_gen_my_service::kInterfaceDef_control_cmd,
     };
 
-    lpipe::Endpoint ep(configs, 2, "/lpipe_myapp");
+    // Reader: opens existing shm, reads ALL interfaces
+    lpipe::Endpoint ep(defs, 2, lpipe::Role::Reader,
+                        lpipe_gen_my_service::kShmName);
 
-    // Read sensor data
     int received = 0;
     while (received < 100) {
-        lpipe_gen::sensor_data data{};
+        lpipe_gen_my_service::sensor_data data{};
         lpipe::Error err = ep.read(0, data);
 
         if (err == lpipe::Error::BufferEmpty) {
@@ -168,8 +177,8 @@ int main() {
             return 1;
         }
 
-        fprintf(stderr, "temp=%.1f pressure=%.1f status=%u\n",
-                data.temperature, data.pressure, data.status);
+        printf("temp=%.1f pressure=%.1f status=%u\n",
+               data.temperature, data.pressure, data.status);
         received++;
     }
 
@@ -184,36 +193,79 @@ mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 make
 
-# Run both processes (creator/Process A must start first)
-./my_app_process_a &
-./my_app_process_b
+# Run Owner first (creates shared memory)
+./my_owner_app &
+
+# Run Reader second
+./my_reader_app
 ```
+
+## 6. Multi-Service Reader
+
+To read from multiple services in one process, create multiple `Endpoint` instances:
+
+```cpp
+// Read from hvac and ego simultaneously
+#include "lpipe_gen_hvac_all.hpp"
+#include "lpipe_gen_ego_all.hpp"
+
+const lpipe::InterfaceDef hvac_defs[] = {
+    lpipe_gen_hvac::kInterfaceDef_temperature,
+    lpipe_gen_hvac::kInterfaceDef_humidity,
+    lpipe_gen_hvac::kInterfaceDef_air_quality,
+};
+lpipe::Endpoint hvac_ep(hvac_defs, 3, lpipe::Role::Reader,
+                         lpipe_gen_hvac::kShmName);
+
+const lpipe::InterfaceDef ego_defs[] = {
+    lpipe_gen_ego::kInterfaceDef_wheel_speeds,
+    lpipe_gen_ego::kInterfaceDef_brake_states,
+};
+lpipe::Endpoint ego_ep(ego_defs, 2, lpipe::Role::Reader,
+                        lpipe_gen_ego::kShmName);
+
+// Poll both endpoints
+while (true) {
+    lpipe_gen_hvac::temperature temp{};
+    if (hvac_ep.read(0, temp) == lpipe::Error::Ok) {
+        printf("Temperature: %.1f\n", temp.value);
+    }
+
+    lpipe_gen_ego::wheel_speeds ws{};
+    if (ego_ep.read(0, ws) == lpipe::Error::Ok) {
+        printf("Wheel speeds: fl=%.1f fr=%.1f rl=%.1f rr=%.1f\n",
+               ws.fl, ws.fr, ws.rl, ws.rr);
+    }
+}
+```
+
+Note: Each config needs its own include directory (`-I build/generated/hvac -I build/generated/ego`) so the config-specific umbrella header (`lpipe_gen_hvac_all.hpp` vs `lpipe_gen_ego_all.hpp`) resolves correctly.
 
 ## Compile-Time Options
 
 | Option | Description |
 |--------|-------------|
-| `LPIPE_NO_FCNTL_LOCK` | Skip fcntl byte-range lock checks. Use only in single-process testing or environments where fcntl locks on shm fds don't work. |
+| `LPIPE_NO_FCNTL_LOCK` | Skip fcntl lock checks. Use only in single-process testing or on systems where fcntl on `/dev/shm` (tmpfs) is unreliable. |
 | `CMAKE_BUILD_TYPE=Release` | Enable `-O3 -march=native` optimizations. |
-
-Example:
-
-```bash
-cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-DLPIPE_NO_FCNTL_LOCK"
-```
 
 ## Troubleshooting
 
 | Problem | Solution |
 |---------|----------|
-| `lpipe_gen_all.hpp not found` | Ensure `add_dependencies(my_app generate_my_interfaces)` is set and `${CMAKE_BINARY_DIR}/my_gen` is in `target_include_directories` |
-| `ShmCreateFailed` | Check that `/dev/shm` is mounted and has enough space (`df -h /dev/shm`) |
-| `ShmLockFailed` | Another process is already the sender for this interface. Kill it or use a different shm name |
+| `lpipe_gen_my_service_all.hpp not found` | Ensure `add_dependencies` is set and generated dir is in `target_include_directories` |
+| `ShmCreateFailed` | Check that `/dev/shm` is mounted and has enough space |
+| `ShmLockFailed` | Another process is already the Owner for this config. Kill it or use a different config name |
 | `LayoutMismatch` | Both processes must use the same JSON config. Regenerate headers and rebuild |
+| `AccessDenied` | The Reader endpoint cannot write. Only Owners can write interfaces |
 | Stale `/dev/shm/lpipe_*` segments | Remove manually: `rm /dev/shm/lpipe_*` or use `tools/lpipe_cleanup.cpp` |
 
-## Notes
+## Key Changes from v1
 
-- **Startup order**: The process that is Sender on the first interface (interface 0) must start first. It creates the shared memory. The other process opens it with exponential backoff.
-- **Shared memory name**: Must start with `/` (e.g., `/lpipe_myapp`). Both processes must use the same name.
-- **Cleanup**: The creating process's `ShmRegion` destructor calls `shm_unlink`. If a process crashes, the segment remains until manually cleaned up.
+- **No per-interface roles**: The `Role` is now per-Endpoint (entire config), not per-interface.
+- **`InterfaceConfig` removed**: The Endpoint constructor takes `InterfaceDef*` directly.
+- **Config `"name"` required**: The JSON must include a top-level `"name"` field.
+- **Owner writes all**: The Owner process writes ALL interfaces in the config.
+- **Readers cannot write**: Calling `write()` on a Reader endpoint returns `Error::AccessDenied`.
+- **Config-level fcntl lock**: One fcntl lock for the entire config, not per-interface byte-range locks.
+- **`LPIPE_VERSION=2`**: `InterfaceMeta` layout changed — v1 and v2 segments are binary-incompatible.
+- **`session_id` per interface**: Each interface has its own `session_id` in `InterfaceMeta` (offset 8, after `write_index` and `read_index`). The Owner increments it on restart; Readers detect the change to reset counter tracking.

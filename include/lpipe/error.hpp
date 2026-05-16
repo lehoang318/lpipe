@@ -14,10 +14,11 @@ enum class Error : int32_t {
     ShmOpenFailed   = -11,
     ShmTruncFailed  = -12,
     ShmMapFailed    = -13,
-    ShmLockFailed   = -14,   // fcntl lock failure (another sender exists for this interface)
+    ShmLockFailed   = -14,   // fcntl lock failure (another Owner exists for this shm)
     InvalidArg      = -20,
     InvalidLayout   = -21,
     LayoutMismatch  = -22,   // InterfaceDesc mismatch between endpoints
+    AccessDenied    = -30,   // Reader attempted to write
 };
 
 inline const char* error_string(Error e) {
@@ -34,6 +35,7 @@ inline const char* error_string(Error e) {
         case Error::InvalidArg:      return "Invalid argument";
         case Error::InvalidLayout:   return "Invalid layout";
         case Error::LayoutMismatch:  return "Layout mismatch";
+        case Error::AccessDenied:    return "Access denied (Reader cannot write)";
     }
     return "Unknown error";
 }

@@ -3,7 +3,9 @@
 ${interface_includes}
 #include "lpipe/common.hpp"
 
-namespace lpipe_gen {
+namespace ${namespace} {
+
+constexpr const char* kShmName = "${shm_name}";
 
 constexpr uint32_t kInterfaceCount = ${iface_count};
 
@@ -17,4 +19,4 @@ constexpr uint64_t kTotalShmSize = ${total_size};
 // These eliminate the need for C++ recomputation (addresses review F#19)
 ${offset_constants}
 
-} // namespace lpipe_gen
+} // namespace ${namespace}

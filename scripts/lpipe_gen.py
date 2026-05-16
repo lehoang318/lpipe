@@ -62,7 +62,8 @@ def generate_member_declaration(attr: schema.Attribute) -> str:
 
 def generate_interface_header(iface: schema.Interface,
                                output_dir: str,
-                               templates_dir: str) -> tuple:
+                               templates_dir: str,
+                               namespace: str) -> tuple:
     """Generate a per-interface C++ header. Returns (struct_size, struct_align, record_size)."""
     template_path = os.path.join(templates_dir, "interface_hpp.tmpl")
     try:
@@ -80,6 +81,7 @@ def generate_interface_header(iface: schema.Interface,
     members = "\n".join(member_lines)
 
     content = template.substitute(
+        namespace=namespace,
         struct_name=iface.name,
         members=members,
         iface_name=iface.name,
@@ -163,6 +165,9 @@ def compute_layout_offsets(config: schema.Config,
 def generate_layout_header(config: schema.Config,
                             output_dir: str,
                             templates_dir: str,
+                            namespace: str,
+                            shm_name: str,
+                            config_name: str,
                             struct_cache: dict = None) -> None:
     """Generate the layout header with InterfaceDef array, offsets, and total size.
 
@@ -206,6 +211,8 @@ def generate_layout_header(config: schema.Config,
     offset_constants = "\n".join(offset_lines)
 
     content = template.substitute(
+        namespace=namespace,
+        shm_name=shm_name,
         interface_includes=interface_includes,
         iface_count=str(len(config.interfaces)),
         def_list=def_list,
@@ -213,7 +220,7 @@ def generate_layout_header(config: schema.Config,
         offset_constants=offset_constants,
     )
 
-    out_path = os.path.join(output_dir, "lpipe_gen_layout.hpp")
+    out_path = os.path.join(output_dir, f"lpipe_gen_{config_name}_layout.hpp")
     with open(out_path, "w") as f:
         f.write(content)
 
@@ -226,7 +233,9 @@ def generate_layout_header(config: schema.Config,
 
 def generate_all_header(config: schema.Config,
                          output_dir: str,
-                         templates_dir: str) -> None:
+                         templates_dir: str,
+                         namespace: str,
+                         config_name: str) -> None:
     """Generate the umbrella include header."""
     template_path = os.path.join(templates_dir, "all_hpp.tmpl")
     try:
@@ -236,16 +245,16 @@ def generate_all_header(config: schema.Config,
         print(f"ERROR: Template file not found: {template_path}", file=sys.stderr)
         sys.exit(1)
 
-    # Include list: per-interface headers + layout header
+    # Include list: per-interface headers + config-specific layout header
     inc_lines = []
     for iface in config.interfaces:
         inc_lines.append(f'#include "lpipe_gen_{iface.name}.hpp"')
-    inc_lines.append('#include "lpipe_gen_layout.hpp"')
+    inc_lines.append(f'#include "lpipe_gen_{config_name}_layout.hpp"')
     include_list = "\n".join(inc_lines)
 
     content = template.substitute(include_list=include_list)
 
-    out_path = os.path.join(output_dir, "lpipe_gen_all.hpp")
+    out_path = os.path.join(output_dir, f"lpipe_gen_{config_name}_all.hpp")
     with open(out_path, "w") as f:
         f.write(content)
 
@@ -278,21 +287,28 @@ def main() -> None:
         print(f"ERROR: Templates directory not found: {templates_dir}", file=sys.stderr)
         sys.exit(1)
 
+    # Compute namespace and SHM name from config name
+    namespace = f"lpipe_gen_{config.name}"
+    shm_name = f"/lpipe_{config.name}"
+    config_name = config.name
+
     # Generate per-interface headers, caching struct metadata
     print(f"Generating per-interface headers...")
     struct_cache = {}
     for iface in config.interfaces:
         struct_size, struct_align, record_size = generate_interface_header(
-            iface, output_dir, templates_dir)
+            iface, output_dir, templates_dir, namespace)
         struct_cache[iface.name] = (struct_size, struct_align, record_size)
 
     # Generate layout header (pass cache to avoid recomputation)
     print(f"Generating layout header...")
-    generate_layout_header(config, output_dir, templates_dir, struct_cache)
+    generate_layout_header(config, output_dir, templates_dir,
+                           namespace, shm_name, config_name, struct_cache)
 
     # Generate all-in-one header
     print(f"Generating all-in-one header...")
-    generate_all_header(config, output_dir, templates_dir)
+    generate_all_header(config, output_dir, templates_dir,
+                        namespace, config_name)
 
     # Summary
     n_ifaces = len(config.interfaces)

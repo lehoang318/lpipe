@@ -54,10 +54,7 @@ public:
                                  + static_cast<uint64_t>(ts.tv_nsec);
         }
 
-        // Persist next_counter BEFORE the release fence
-        meta_->next_counter = next_counter;
-
-        // Release fence: ensure all previous stores (data, counter, timestamp, next_counter)
+        // Release fence: ensure all previous stores (data, counter, timestamp)
         // are globally visible before the write_index advance.
         std::atomic_thread_fence(std::memory_order_release);
 

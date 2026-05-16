@@ -4,11 +4,7 @@ add_library(lpipe_core STATIC
 )
 target_include_directories(lpipe_core PUBLIC
     ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_BINARY_DIR}/generated
 )
-
-# Ensure generated headers are ready before building
-add_dependencies(lpipe_core generate_lpipe)
 
 # Conditionally link librt — only needed on older glibc (<2.17)
 include(CheckLibraryExists)

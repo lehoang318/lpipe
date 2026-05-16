@@ -50,6 +50,7 @@ def _del_tmp(path: str) -> None:
 
 _VALID_CONFIG = {
     "version": "1",
+    "name": "test_cfg",
     "interfaces": [
         {
             "name": "vehicle_state",
@@ -82,12 +83,83 @@ _VALID_CONFIG = {
 class TestValidationPositive(unittest.TestCase):
     """Positive test — valid config must parse without errors."""
 
+    def test_config_with_name(self) -> None:
+        """Valid config with name field parses correctly, cfg.name matches."""
+        path = _make_config(_VALID_CONFIG)
+        try:
+            cfg = schema.validate_config(path)
+            self.assertEqual(cfg.name, "test_cfg")
+        finally:
+            _del_tmp(path)
+
+    def test_name_valid_underscore(self) -> None:
+        """Name with underscore is a valid C identifier."""
+        data = {
+            "version": "1",
+            "name": "hvac_system",
+            "interfaces": [
+                {
+                    "name": "sensor",
+                    "max_records": 10,
+                    "attributes": [{"name": "val", "type": "uint8"}],
+                }
+            ],
+        }
+        path = _make_config(data)
+        try:
+            cfg = schema.validate_config(path)
+            self.assertEqual(cfg.name, "hvac_system")
+        finally:
+            _del_tmp(path)
+
+    def test_name_valid_uppercase(self) -> None:
+        """Name with uppercase letters is a valid C identifier."""
+        data = {
+            "version": "1",
+            "name": "Hvac",
+            "interfaces": [
+                {
+                    "name": "sensor",
+                    "max_records": 10,
+                    "attributes": [{"name": "val", "type": "uint8"}],
+                }
+            ],
+        }
+        path = _make_config(data)
+        try:
+            cfg = schema.validate_config(path)
+            self.assertEqual(cfg.name, "Hvac")
+        finally:
+            _del_tmp(path)
+
+    def test_name_63_chars_passes(self) -> None:
+        """A 63-character name (boundary) must be accepted."""
+        name = "a" * 63  # exactly 63 chars
+        data = {
+            "version": "1",
+            "name": name,
+            "interfaces": [
+                {
+                    "name": "sensor",
+                    "max_records": 10,
+                    "attributes": [{"name": "val", "type": "uint8"}],
+                }
+            ],
+        }
+        path = _make_config(data)
+        try:
+            cfg = schema.validate_config(path)
+            self.assertEqual(cfg.name, name)
+        finally:
+            _del_tmp(path)
+
     def test_valid_config(self) -> None:
         path = _make_config(_VALID_CONFIG)
         try:
             cfg = schema.validate_config(path)
             self.assertIsInstance(cfg, schema.Config)
             self.assertEqual(cfg.version, "1")
+            self.assertEqual(cfg.name, "test_cfg")
             self.assertEqual(len(cfg.interfaces), 2)
 
             # vehicle_state
@@ -134,7 +206,7 @@ class TestValidationNegative(unittest.TestCase):
     # ----- 1. Empty interfaces array -----
 
     def test_empty_interfaces(self) -> None:
-        data = {"version": "1", "interfaces": []}
+        data = {"version": "1", "name": "test_cfg", "interfaces": []}
         self._assert_fails(data, "non-empty array")
 
     # ----- 2. Empty attributes list -----
@@ -142,6 +214,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_empty_attributes(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -157,6 +230,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_unsupported_type(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -174,6 +248,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_max_records_zero(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -189,6 +264,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_max_records_negative(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -204,6 +280,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_max_records_too_large(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -219,6 +296,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_bytes_without_size(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -234,6 +312,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_bytes_zero_size(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -251,6 +330,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_bytes_excessive_size(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -270,6 +350,7 @@ class TestValidationNegative(unittest.TestCase):
         from unittest.mock import patch
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -296,6 +377,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_duplicate_interface_names(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -316,6 +398,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_duplicate_attribute_names(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -334,6 +417,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_invalid_attribute_name_digit(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -349,6 +433,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_invalid_attribute_name_special_chars(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -365,6 +450,7 @@ class TestValidationNegative(unittest.TestCase):
         name = "a" * 64  # 64 chars — exceeds max of 63
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": name,
@@ -380,6 +466,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_missing_attribute_name(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -395,6 +482,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_missing_attribute_type(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -416,6 +504,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_invalid_interface_name_digit(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "1interface",
@@ -431,6 +520,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_empty_interface_name(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "",
@@ -446,6 +536,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_float_max_records(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -461,6 +552,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_bool_max_records(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -476,6 +568,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_negative_bytes_size(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -493,6 +586,7 @@ class TestValidationNegative(unittest.TestCase):
     def test_too_many_interfaces(self) -> None:
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": f"iface{i}",
@@ -508,6 +602,7 @@ class TestValidationNegative(unittest.TestCase):
 
     def test_missing_version(self) -> None:
         data = {
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "iface1",
@@ -518,12 +613,114 @@ class TestValidationNegative(unittest.TestCase):
         }
         self._assert_fails(data, "Unsupported config version")
 
-    # ----- 26. Total SHM size exceeds 1 GiB -----
+    # ----- 26. Name field tests -----
+
+    def test_missing_name(self) -> None:
+        data = {
+            "version": "1",
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "Config name must be")
+
+    def test_empty_name(self) -> None:
+        data = {
+            "version": "1",
+            "name": "",
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "non-empty")
+
+    def test_name_too_long(self) -> None:
+        data = {
+            "version": "1",
+            "name": "a" * 64,
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "too long")
+
+    def test_name_not_c_identifier_digit(self) -> None:
+        data = {
+            "version": "1",
+            "name": "1bad",
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "not a valid C identifier")
+
+    def test_name_not_string_int(self) -> None:
+        """Config name must be a string (integer fails)."""
+        data = {
+            "version": "1",
+            "name": 123,
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "non-empty string")
+
+    def test_name_not_string_null(self) -> None:
+        """Config name must be a string (null fails)."""
+        data = {
+            "version": "1",
+            "name": None,
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "non-empty string")
+
+    def test_name_not_c_identifier_special(self) -> None:
+        data = {
+            "version": "1",
+            "name": "bad-name!",
+            "interfaces": [
+                {
+                    "name": "iface1",
+                    "max_records": 10,
+                    "attributes": [{"name": "x", "type": "uint8"}],
+                }
+            ],
+        }
+        self._assert_fails(data, "not a valid C identifier")
+
+    # ----- 27. Total SHM size exceeds 1 GiB -----
 
     def test_total_shm_exceeds_1gib(self) -> None:
         # Single interface with max-size bytes attribute and many records
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "big_iface",
@@ -570,6 +767,7 @@ class TestValidationEdgeCase(unittest.TestCase):
         """Python keywords are valid C identifiers, so they must be accepted."""
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": "class",
@@ -590,6 +788,7 @@ class TestValidationEdgeCase(unittest.TestCase):
         """Maximum possible sum (64*65536=4,194,304 << 2^31) must pass."""
         data = {
             "version": "1",
+            "name": "test_cfg",
             "interfaces": [
                 {
                     "name": f"iface{i}",

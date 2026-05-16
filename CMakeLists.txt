@@ -11,15 +11,31 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     add_compile_options(-O3 -DNDEBUG -march=native)
 endif()
 
-# --- Code generation custom target ---
-add_custom_target(generate_lpipe ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated
+# --- Code generation for hvac config ---
+add_custom_target(generate_lpipe_hvac ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/hvac
     COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/lpipe_gen.py
-            ${CMAKE_SOURCE_DIR}/config/example_interfaces.json
-            ${CMAKE_BINARY_DIR}/generated
-    COMMENT "Generating lpipe interface headers..."
+            ${CMAKE_SOURCE_DIR}/config/hvac.json
+            ${CMAKE_BINARY_DIR}/generated/hvac
+    COMMENT "Generating lpipe interface headers for hvac..."
     DEPENDS
-        ${CMAKE_SOURCE_DIR}/config/example_interfaces.json
+        ${CMAKE_SOURCE_DIR}/config/hvac.json
+        ${CMAKE_SOURCE_DIR}/scripts/lpipe_gen.py
+        ${CMAKE_SOURCE_DIR}/scripts/schema.py
+        ${CMAKE_SOURCE_DIR}/templates/interface_hpp.tmpl
+        ${CMAKE_SOURCE_DIR}/templates/layout_hpp.tmpl
+        ${CMAKE_SOURCE_DIR}/templates/all_hpp.tmpl
+)
+
+# --- Code generation for ego config ---
+add_custom_target(generate_lpipe_ego ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/ego
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/lpipe_gen.py
+            ${CMAKE_SOURCE_DIR}/config/ego.json
+            ${CMAKE_BINARY_DIR}/generated/ego
+    COMMENT "Generating lpipe interface headers for ego..."
+    DEPENDS
+        ${CMAKE_SOURCE_DIR}/config/ego.json
         ${CMAKE_SOURCE_DIR}/scripts/lpipe_gen.py
         ${CMAKE_SOURCE_DIR}/scripts/schema.py
         ${CMAKE_SOURCE_DIR}/templates/interface_hpp.tmpl

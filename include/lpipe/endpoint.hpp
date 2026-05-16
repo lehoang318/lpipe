@@ -12,11 +12,10 @@
 //     the write_index advance, the slot remains in a "written but unrevealed"
 //     state — the receiver will never see it. This is safe.
 //
-//   - write() stores next_counter BEFORE the release fence. If a signal
-//     occurs after the fence but before the next instruction, write_index
-//     has been advanced but next_counter may not yet reflect the latest
-//     counter. On the next write(), next_counter is restored from the local
-//     counter state, not from shared memory, so this is safe.
+//   - write() maintains next_counter solely in the Endpoint's local
+//     InterfaceState; it is never stored in shared memory. Signal safety
+//     is therefore unaffected by this field — there is no shared state to
+//     corrupt or leave in an inconsistent view.
 //
 //   - read() loads write_index with acquire, which guarantees visibility of
 //     all prior sender stores. If a signal occurs during memcpy of user data,
@@ -51,52 +50,53 @@ namespace lpipe {
 
 class Endpoint {
 public:
-    // configs: array of InterfaceConfig, one per interface.
-    // count:   number of interfaces.
+    // defs:   array of InterfaceDef, one per interface.
+    // count:  number of interfaces.
+    // role:   single Role for ALL interfaces (Owner or Reader).
     // shm_name: e.g., "/lpipe_myapp"
     //
     // Shm creation logic:
-    //   If this Endpoint's role for configs[0] (first interface) is Sender:
+    //   If role == Owner:
     //     - Uses ShmRegion::Mode::CreateOrOpen.
-    //     - On fresh create: writes ShmHeader (magic, version, count, total_size,
-    //       creator_pid=getpid()), InterfaceDesc entries, initializes InterfaceMeta.
+    //     - On fresh create: writes ShmHeader (magic, version, count,
+    //       total_size, owner_pid=getpid()), InterfaceDesc entries,
+    //       initializes InterfaceMeta for ALL interfaces.
     //     - On resume (prior crash): validates ShmHeader, does NOT zero region.
-    //   If this Endpoint's role for configs[0] is Receiver:
+    //   If role == Reader:
     //     - Uses ShmRegion::Mode::OpenOnly (retries if shm not yet created).
-    //     - Validates ShmHeader and InterfaceDesc entries against configs.
+    //     - Validates ShmHeader and InterfaceDesc entries against defs.
     //
     // Per-interface initialization:
-    //   For each interface i in [0, count):
-    //     If configs[i].role == Sender:
-    //       - Acquire byte-range fcntl write-lock on InterfaceMeta region.
-    //       - Write sender_pid = getpid() into InterfaceMeta.sender_pid.
-    //       - Increment InterfaceMeta.session_id (new session).
-    //       - next_counter = 0 (session-local counter, always reset).
-    //     If configs[i].role == Receiver:
-    //       - expected_counter = 0.
-    //       - Record last_seen_session_id = InterfaceMeta.session_id.
-    Endpoint(const InterfaceConfig* configs, uint32_t count,
-             const char* shm_name);
+    //   Owner:
+    //     - Acquires a single config-level fcntl write-lock on ShmHeader range.
+    //     - For all interfaces: sets next_counter = 0 (write side),
+    //       expected_counter = 0, last_seen_session_id = UINT64_MAX (read side).
+    //     - On resume: increments session_id on all interfaces.
+    //   Reader:
+    //     - For all interfaces: sets expected_counter = 0,
+    //       last_seen_session_id = UINT64_MAX.
+    Endpoint(const InterfaceDef* defs, uint32_t count,
+             Role role, const char* shm_name);
 
     ~Endpoint();
 
     // Write a record to interface #index.
-    // Only valid if this endpoint's role for this interface is Sender.
+    // Only valid if role_ == Role::Owner. Returns Error::AccessDenied otherwise.
     // Bounds-checked: throws std::out_of_range if index >= count_.
     template<typename T>
     Error write(uint32_t index, const T& data);
 
     // Read a record from interface #index.
-    // Only valid if this endpoint's role for this interface is Receiver.
+    // Valid for both Owner and Reader (Owner can also read).
     // Bounds-checked: throws std::out_of_range if index >= count_.
-    // On session_id change (sender restart), auto-resets expected_counter to 0.
+    // On session_id change (Owner restart), auto-resets expected_counter to 0.
     template<typename T>
     Error read(uint32_t index, T& data,
                uint64_t* out_timestamp_ns = nullptr,
                uint8_t*  out_counter = nullptr);
 
-    // Query role for a given interface.
-    Role     role(uint32_t index) const;
+    // Query role (no index — single role for the entire endpoint).
+    Role     role() const noexcept;
     uint32_t count() const noexcept;
     const ShmHeader* header() const;
 
@@ -107,24 +107,24 @@ private:
         InterfaceMeta*  meta;               // pointer to InterfaceMeta in shm
         uint32_t        max_records;
         uint32_t        record_size;
-        Role            role;
-        uint8_t         next_counter;       // meaningful when role == Sender
-        uint8_t         expected_counter;   // meaningful when role == Receiver
-        uint64_t        last_seen_session_id; // for Receiver roles: detect sender restart
+        uint8_t         next_counter;       // meaningful when role_ == Owner
+        uint8_t         expected_counter;   // meaningful for read (BOTH Owner and Reader)
+        uint64_t        last_seen_session_id; // for read: detect Owner restart (BOTH Owner and Reader)
     };
 
-    // Compute total shared memory size required for given interface configs.
-    static uint64_t compute_total_size(const InterfaceConfig* configs, uint32_t count);
+    // Compute total shared memory size required for given interface defs.
+    static uint64_t compute_total_size(const InterfaceDef* defs, uint32_t count);
 
     // Compute per-interface offsets and store offets in provided arrays.
     // Returns total size.
-    static uint64_t compute_offsets(const InterfaceConfig* configs, uint32_t count,
+    static uint64_t compute_offsets(const InterfaceDef* defs, uint32_t count,
                                     uint64_t* out_buffer_offsets,
                                     uint64_t* out_meta_offsets);
 
     ShmRegion                    shm_;
     std::vector<InterfaceState>  interfaces_;
     uint32_t                     count_;
+    Role                         role_;         // single role for entire config
 };
 
 // ============================================================================
@@ -139,9 +139,12 @@ Error Endpoint::write(uint32_t index, const T& data) {
             " out of bounds (count=" + std::to_string(count_) + ")");
     }
 
-    auto& state = interfaces_[index];
-    assert(state.role == Role::Sender && "write() called on non-Sender interface");
+    // Access check: only Owner can write
+    if (role_ != Role::Owner) {
+        return Error::AccessDenied;
+    }
 
+    auto& state = interfaces_[index];
     TypedCircularBuffer<T> buffer(state.buffer_base, state.meta,
                                    state.max_records, state.record_size);
     return buffer.try_push(data, state.next_counter);
@@ -157,9 +160,9 @@ Error Endpoint::read(uint32_t index, T& data,
     }
 
     auto& state = interfaces_[index];
-    assert(state.role == Role::Receiver && "read() called on non-Receiver interface");
+    // No role check — both Owner and Reader can read.
 
-    // Detect sender restart: check per-interface session_id with acquire
+    // Detect Owner restart: check per-interface session_id with acquire
     uint64_t current_session = state.meta->session_id.load(std::memory_order_acquire);
 
     // Lazy init: capture current session_id on first read() call
@@ -168,7 +171,7 @@ Error Endpoint::read(uint32_t index, T& data,
     }
 
     if (current_session != state.last_seen_session_id) {
-        // Sender restarted — reset expected counter.
+        // Owner restarted — reset expected counter.
         // Counter sequence is session-local; new session starts at counter=1,
         // so receiver resets to 0 (next pop increments to 1).
         state.expected_counter = 0;

@@ -49,6 +49,7 @@ class Interface:
 @dataclass
 class Config:
     version: str
+    name: str
     interfaces: List[Interface] = field(default_factory=list)
 
 
@@ -131,6 +132,18 @@ def _check_version(data: Dict[str, Any]) -> Optional[str]:
     version = data.get("version")
     if version != "1":
         return f"Unsupported config version: '{version}' (expected '1')"
+    return None
+
+
+def _check_name(data: Dict[str, Any]) -> Optional[str]:
+    """Rule: Config must have a valid 'name' field (C identifier, 1–63 chars)."""
+    name = data.get("name")
+    if not isinstance(name, str) or not name:
+        return "Config name must be a non-empty string"
+    if len(name) > 63:
+        return f"Config name is too long ({len(name)} > 63 characters)"
+    if not is_valid_c_identifier(name):
+        return f"Config name '{name}' is not a valid C identifier"
     return None
 
 
@@ -350,6 +363,12 @@ def validate_config(json_path: str) -> Config:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
+    # 2b. Name
+    err = _check_name(data)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        sys.exit(1)
+
     # 3. Interfaces array
     err = _check_interfaces_array(data)
     if err:
@@ -399,7 +418,7 @@ def validate_config(json_path: str) -> Config:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
-    return Config(version="1", interfaces=interfaces)
+    return Config(version="1", name=data["name"], interfaces=interfaces)
 
 
 # ---------------------------------------------------------------------------

@@ -8,14 +8,14 @@
 namespace lpipe {
 
 static constexpr uint32_t LPIPE_MAGIC            = 0x4C504950;  // "LPIP"
-static constexpr uint32_t LPIPE_VERSION           = 1;
+static constexpr uint32_t LPIPE_VERSION           = 2;  // InterfaceMeta layout changed (v1 incompatible)
 static constexpr uint32_t LPIPE_MAX_INTERFACES    = 64;
 static constexpr uint64_t LPIPE_MAX_BYTES_ATTR    = 65536;       // 64 KiB max for 'bytes' type
 static constexpr uint32_t LPIPE_MAX_INTERFACE_NAME = 63;         // leave room for null terminator
 
 enum class Role : uint8_t {
-    Sender   = 0,
-    Receiver = 1,
+    Owner  = 0,   // Creates/owns the shm, writes ALL interfaces, can also read
+    Reader = 1,   // Opens existing shm, reads ALL interfaces (cannot write)
 };
 
 struct alignas(64) ShmHeader {
@@ -24,7 +24,7 @@ struct alignas(64) ShmHeader {
     uint32_t interface_count;
     std::atomic<uint32_t> initialized; // 0=creating, 1=ready (release-store after all descriptors written)
     uint64_t total_size;
-    uint32_t creator_pid;         // PID of process that created the shm (sender of first interface)
+    uint32_t owner_pid;           // PID of the Owner process
     uint8_t  _reserved[32];
     // total_size follows initialized (both 4 bytes) to keep sizeof == 64
 };
@@ -48,12 +48,10 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 16, "RecordHeader must be exactly 16 bytes");
 
 struct alignas(64) InterfaceMeta {
-    std::atomic<uint32_t> write_index;
-    std::atomic<uint32_t> read_index;
-    std::atomic<uint64_t> session_id;   // per-interface: acquire/release access for sender restart detection
-    std::atomic<uint32_t> sender_pid;   // PID of the sender process for THIS interface (0 = none)
-    uint8_t               next_counter; // persisted on every push (best-effort, not authoritative across sessions)
-    uint8_t               _padding[43];
+    std::atomic<uint32_t> write_index;    // offset 0
+    std::atomic<uint32_t> read_index;     // offset 4
+    std::atomic<uint64_t> session_id;     // offset 8 — per-interface: incremented by Owner on restart
+    uint8_t               _padding[48];   // offset 16 — reserved for future use
 };
 static_assert(sizeof(InterfaceMeta) == 64, "InterfaceMeta must be exactly 64 bytes");
 
@@ -63,12 +61,6 @@ struct InterfaceDef {
     uint32_t    max_records;
     uint32_t    record_size;
     uint32_t    record_align;
-};
-
-// Per-interface configuration passed to Endpoint constructor
-struct InterfaceConfig {
-    InterfaceDef def;
-    Role         role;
 };
 
 // Lock-free assertions — build must fail if atomics are not lock-free

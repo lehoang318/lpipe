@@ -478,9 +478,9 @@ static void test_two_buffers_same_memory() {
 }
 
 // -----------------------------------------------------------------
-// Test 10: session_id and sender_pid fields in InterfaceMeta
+// Test 10: session_id field in InterfaceMeta
 // -----------------------------------------------------------------
-static void test_session_sender() {
+static void test_session_id_atomic() {
     constexpr uint32_t MAX_RECORDS = 8;
     constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
@@ -491,19 +491,11 @@ static void test_session_sender() {
     if (meta->session_id.load() != 0) {
         throw std::runtime_error("session_id should default to 0");
     }
-    if (meta->sender_pid.load() != 0) {
-        throw std::runtime_error("sender_pid should default to 0");
-    }
 
     // Set and verify atomic operations
     meta->session_id.store(42);
     if (meta->session_id.load() != 42) {
         throw std::runtime_error("session_id store/load failed");
-    }
-
-    meta->sender_pid.store(12345);
-    if (meta->sender_pid.load() != 12345) {
-        throw std::runtime_error("sender_pid store/load failed");
     }
 
     // Atomic read-modify-write
@@ -517,13 +509,13 @@ static void test_session_sender() {
 }
 
 // -----------------------------------------------------------------
-// Test 11: creator_pid and initialized in ShmHeader
+// Test 11: owner_pid and initialized in ShmHeader
 // -----------------------------------------------------------------
 static void test_shm_header_fields() {
     lpipe::ShmHeader hdr{};
 
-    if (hdr.creator_pid != 0) {
-        throw std::runtime_error("creator_pid should default to 0");
+    if (hdr.owner_pid != 0) {
+        throw std::runtime_error("owner_pid should default to 0");
     }
     if (hdr.initialized != 0) {
         throw std::runtime_error("initialized should default to 0");
@@ -538,7 +530,7 @@ static void test_shm_header_fields() {
     hdr.interface_count = 2;
     hdr.initialized = 1;
     hdr.total_size = 65536;
-    hdr.creator_pid = static_cast<uint32_t>(getpid());
+    hdr.owner_pid = static_cast<uint32_t>(getpid());
 
     if (hdr.magic != lpipe::LPIPE_MAGIC) {
         throw std::runtime_error("magic not set correctly");
@@ -555,8 +547,8 @@ static void test_shm_header_fields() {
     if (hdr.total_size != 65536) {
         throw std::runtime_error("total_size not set correctly");
     }
-    if (hdr.creator_pid != static_cast<uint32_t>(getpid())) {
-        throw std::runtime_error("creator_pid not set correctly");
+    if (hdr.owner_pid != static_cast<uint32_t>(getpid())) {
+        throw std::runtime_error("owner_pid not set correctly");
     }
 }
 
@@ -575,7 +567,7 @@ int main() {
     TEST("Timestamp non-zero and monotonic") { test_timestamp_monotonic(); } ENDTEST();
     TEST("Counter initialization 0→1")       { test_counter_initialization(); } ENDTEST();
     TEST("Two buffers same memory")          { test_two_buffers_same_memory(); } ENDTEST();
-    TEST("session_id and sender_pid")        { test_session_sender(); } ENDTEST();
+    TEST("session_id atomic field")          { test_session_id_atomic(); } ENDTEST();
     TEST("ShmHeader fields")                 { test_shm_header_fields(); } ENDTEST();
 
     fprintf(stderr, "\n%d / %d tests passed\n", g_tests - g_failures, g_tests);

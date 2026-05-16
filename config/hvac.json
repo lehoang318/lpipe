@@ -1,0 +1,27 @@
+{
+  "version": "1",
+  "name": "hvac",
+  "interfaces": [
+    {
+      "name": "temperature",
+      "max_records": 64,
+      "attributes": [
+        { "name": "value", "type": "float32" }
+      ]
+    },
+    {
+      "name": "humidity",
+      "max_records": 64,
+      "attributes": [
+        { "name": "value", "type": "float32" }
+      ]
+    },
+    {
+      "name": "air_quality",
+      "max_records": 64,
+      "attributes": [
+        { "name": "value", "type": "uint32" }
+      ]
+    }
+  ]
+}

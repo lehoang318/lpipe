@@ -6,7 +6,7 @@
 #include "lpipe/common.hpp"
 #include "lpipe/circular_buffer.hpp"
 
-namespace lpipe_gen {
+namespace ${namespace} {
 
 struct ${struct_name} {
 ${members}
@@ -28,4 +28,4 @@ constexpr lpipe::InterfaceDef kInterfaceDef_${iface_name} = {
 
 using ${iface_name}_Buffer = lpipe::TypedCircularBuffer<${struct_name}>;
 
-} // namespace lpipe_gen
+} // namespace ${namespace}

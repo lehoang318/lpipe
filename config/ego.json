@@ -1,0 +1,26 @@
+{
+  "version": "1",
+  "name": "ego",
+  "interfaces": [
+    {
+      "name": "wheel_speeds",
+      "max_records": 64,
+      "attributes": [
+        { "name": "fl", "type": "float32" },
+        { "name": "fr", "type": "float32" },
+        { "name": "rl", "type": "float32" },
+        { "name": "rr", "type": "float32" }
+      ]
+    },
+    {
+      "name": "brake_states",
+      "max_records": 64,
+      "attributes": [
+        { "name": "fl", "type": "uint8" },
+        { "name": "fr", "type": "uint8" },
+        { "name": "rl", "type": "uint8" },
+        { "name": "rr", "type": "uint8" }
+      ]
+    }
+  ]
+}

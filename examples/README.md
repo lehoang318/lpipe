@@ -1,91 +1,144 @@
-# Examples
+# Examples — Three-Process Service-Oriented Demo
 
-Two processes communicating via shared memory using lpipe. Each process is both a sender and a receiver on different interfaces.
+Three independent processes communicating via shared memory using lpipe.
+Each process serves a specific ECU role in a simplified vehicle architecture.
 
-## Interface Roles
+## Process Roles
 
-| Interface | Process A | Process B |
-|-----------|-----------|-----------|
-| `vehicle_state` (itf0) | **Sender** | Receiver |
-| `diagnostics` (itf1) | Receiver | **Sender** |
+| Process | Config Owner | Interfaces Written | Role |
+|---------|-------------|-------------------|------|
+| `bcm_example` | hvac (Body Control Module) | temperature, humidity, air_quality | Owner |
+| `esp_example` | ego (Electronic Stability Program) | wheel_speeds, brake_states | Owner |
+| `ivi_example` | — | — | Reader (both configs) |
 
 ## Interaction Flow
 
 ```mermaid
 sequenceDiagram
-    participant A as Process A
-    participant B as Process B
+    participant BCM as bcm_example (Owner: hvac)
+    participant ESP as esp_example (Owner: ego)
+    participant IVI as ivi_example (Reader)
 
-    A->>A: Create /lpipe_example shm (sender on itf0)
-    A->>B: Write 10 vehicle_state records (via shared memory)
-    B->>B: Open existing shm (receiver on itf0)
-    B->>B: Read 10 vehicle_state records
-    B->>A: Write 10 diagnostics records (via shared memory)
-    A->>A: Read 10 diagnostics records
-    Note over A,B: Both processes exit after all records exchanged
+    Note over BCM: Creates /lpipe_hvac shm
+    Note over ESP: Creates /lpipe_ego shm
+    Note over IVI: Opens both /lpipe_hvac and /lpipe_ego
+
+    loop Every 100ms
+        BCM->>BCM: write temperature, humidity, air_quality
+    end
+
+    loop Every 50ms
+        ESP->>ESP: write wheel_speeds, brake_states
+    end
+
+    loop Polling
+        IVI->>BCM: read temperature, humidity, air_quality
+        IVI->>ESP: read wheel_speeds, brake_states
+        IVI-->>IVI: Print timestamped data to stdout
+    end
+
+    Note over BCM,ESP,IVI: All processes exit cleanly on SIGINT/SIGTERM
 ```
 
 ## Build
 
-The examples are built by default when you build the project:
+Build the entire project (including examples):
 
 ```bash
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make
+cd build
+cmake ..
+make bcm_example esp_example ivi_example
 ```
 
 The executables will be at:
-- `build/examples/example_endpoint_A`
-- `build/examples/example_endpoint_B`
+- `build/examples/bcm_example`
+- `build/examples/esp_example`
+- `build/examples/ivi_example`
 
 ## Run
 
-**Process A must start first** — it creates the shared memory region as the sender on interface 0.
+**Start the Owner processes first** — they create the shared memory regions.
 
-### Terminal 1 — Process A
+### Terminal 1 — BCM (HVAC Owner)
 
 ```bash
 cd build
-./examples/example_endpoint_A
+./examples/bcm_example
 ```
 
-### Terminal 2 — Process B
+### Terminal 2 — ESP (EGO Owner)
 
 ```bash
 cd build
-./examples/example_endpoint_B
+./examples/esp_example
+```
+
+### Terminal 3 — IVI (Reader)
+
+```bash
+cd build
+./examples/ivi_example
+```
+
+Or run all three in a single terminal:
+
+```bash
+cd build
+./examples/bcm_example &
+./examples/esp_example &
+sleep 0.5
+timeout 5 ./examples/ivi_example || true
+kill %1 %2 2>/dev/null
 ```
 
 ### Expected Output
 
-**Process A** writes 10 `vehicle_state` records (speed, gear, rpm, flags), then waits to read 10 `diagnostics` records from Process B.
+The IVI prints one line per received message:
 
-**Process B** reads the 10 `vehicle_state` records from Process A, then writes 10 `diagnostics` records (error_code, severity, message).
+```
+[esp] May 16, 2026 14:30:01: {wheel_speeds: fl=16.8; fr=16.7; rl=16.7; rr=16.6}
+[esp] May 16, 2026 14:30:01: {brake_states: fl=1; fr=0; rl=1; rr=0}
+[bcm] May 16, 2026 14:30:01: {temperature: 22.5}
+[bcm] May 16, 2026 14:30:01: {humidity: 55.3}
+[bcm] May 16, 2026 14:30:01: {air_quality: 42}
+```
 
-Both processes exit after all records are exchanged.
+Each line format:
+
+```
+[<node>] <MMM DD, YYYY HH:MM:SS>: {<interface>: <field>=<value>[; <field>=<value>...]}
+```
+
+- **Node**: `bcm` for hvac data, `esp` for ego data
+- **Timestamp**: formatted with `strftime` using `"%b %d, %Y %H:%M:%S"`
+- **Single-field interfaces** (temperature, humidity, air_quality): `{<name>: <value>}`
+- **Multi-field interfaces** (wheel_speeds, brake_states): `{<name>: <field>=<value>; <field>=<value>; ...}`
 
 ## How It Works
 
-1. **Shared memory creation**: Process A is the sender on the first interface (`vehicle_state`), so it creates the `/lpipe_example` shared memory region via `ShmRegion::CreateOrOpen`.
-2. **Layout initialization**: Process A writes `ShmHeader` and `InterfaceDesc` entries for both interfaces, then sets `initialized = 1` with a release fence.
-3. **Process B opens**: Process B opens the existing shm, spin-waits for `initialized == 1`, then validates that its compile-time interface definitions match the shared memory descriptors.
-4. **Data exchange**: Both processes use `Endpoint::write()` and `Endpoint::read()` on their respective interfaces. The underlying circular buffers are lock-free SPSC with acquire/release memory ordering.
-5. **Cleanup**: When both processes exit, their `Endpoint` destructors release fcntl locks and the `ShmRegion` destructor (on the creating process) calls `shm_unlink`.
+1. **BCM** creates `/lpipe_hvac` shared memory as Owner of the hvac config (3 interfaces). It writes temperature (sinusoidal 18–28°C), humidity (cosine 30–70%), and air_quality (0–500 AQI) every 100ms.
+
+2. **ESP** creates `/lpipe_ego` shared memory as Owner of the ego config (2 interfaces). It writes wheel_speeds (4x float32 with per-wheel variations) and brake_states (4x uint8 alternating pattern) every 50ms.
+
+3. **IVI** opens both shared memory regions as a Reader. It polls all 5 interfaces in a loop, printing data to stdout with timestamps. When no data is available on any interface, it sleeps for 10ms before retrying.
+
+4. **BufferFull handling**: Both Owner processes check `write()` return values and log a warning to stderr if a buffer is full, demonstrating proper backpressure handling.
+
+5. **Clean exit**: All three processes install signal handlers for `SIGINT`/`SIGTERM`. When triggered, they exit their main loops and the `Endpoint` destructor handles cleanup (including `shm_unlink` for the last Owner to exit).
 
 ## Source Files
 
 | File | Description |
 |------|-------------|
-| `endpoint_A_example.cpp` | Process A: sends `vehicle_state`, receives `diagnostics` |
-| `endpoint_B_example.cpp` | Process B: receives `vehicle_state`, sends `diagnostics` |
-| `CMakeLists.txt` | Build targets for both examples |
+| `bcm_example.cpp` | BCM: Owner of hvac config — writes temperature, humidity, air_quality |
+| `esp_example.cpp` | ESP: Owner of ego config — writes wheel_speeds, brake_states |
+| `ivi_example.cpp` | IVI: Reader of both hvac and ego — polls and prints data |
+| `CMakeLists.txt` | Build targets for all three examples |
 
-## Config
+## Configuration
 
-The examples use `config/example_interfaces.json` which defines:
+The examples use two independent config files:
+- `config/hvac.json` — defines `temperature` (float32), `humidity` (float32), `air_quality` (uint32)
+- `config/ego.json` — defines `wheel_speeds` (4× float32), `brake_states` (4× uint8)
 
-- **`vehicle_state`**: `speed_mps` (float32), `gear` (uint8), `rpm` (uint32), `flags` (uint8) — 64 max records
-- **`diagnostics`**: `error_code` (uint32), `severity` (uint8), `message` (bytes[512]) — 128 max records
-
-To modify the interfaces, edit the JSON config and rebuild. The `generate_lpipe` CMake target automatically regenerates headers from the config.
+Each config generates its own namespace and umbrella header, allowing the IVI to include both in the same translation unit without collisions.
