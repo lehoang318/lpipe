@@ -1,13 +1,14 @@
 ---
 description: Coordinate subagents to fulfill requests from users. Delegates to architect, reviewer, developer, and tester subagents.
 mode: primary
-model: opencode-go/kimi-k2.6
+model: opencode-go/qwen3.6-plus
 permission:
   task:
-    "*": deny
+    "*": ask
     architect: allow
-    reviewer: allow
+    peer_architect: allow
     developer: allow
+    peer_developer: allow
     tester: allow
   read: allow
   glob: allow

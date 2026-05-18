@@ -7,67 +7,29 @@
 
 namespace lpipe {
 
-static constexpr uint32_t LPIPE_MAGIC            = 0x4C504950;  // "LPIP"
-static constexpr uint32_t LPIPE_VERSION           = 2;  // InterfaceMeta layout changed (v1 incompatible)
-static constexpr uint32_t LPIPE_MAX_INTERFACES    = 64;
-static constexpr uint64_t LPIPE_MAX_BYTES_ATTR    = 65536;       // 64 KiB max for 'bytes' type
-static constexpr uint32_t LPIPE_MAX_INTERFACE_NAME = 63;         // leave room for null terminator
-
-enum class Role : uint8_t {
-    Owner  = 0,   // Creates/owns the shm, writes ALL interfaces, can also read
-    Reader = 1,   // Opens existing shm, reads ALL interfaces (cannot write)
-};
-
-struct alignas(64) ShmHeader {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t interface_count;
-    std::atomic<uint32_t> initialized; // 0=creating, 1=ready (release-store after all descriptors written)
-    uint64_t total_size;
-    uint32_t owner_pid;           // PID of the Owner process
-    uint8_t  _reserved[32];
-    // total_size follows initialized (both 4 bytes) to keep sizeof == 64
-};
-static_assert(sizeof(ShmHeader) == 64, "ShmHeader must be exactly 64 bytes");
-
-struct InterfaceDesc {
-    char     name[64];
-    uint32_t max_records;
-    uint32_t record_size;       // sizeof(RecordHeader) + sizeof(UserStruct) padded
-    uint64_t buffer_offset;     // byte offset from shm base to slot 0
-    uint64_t meta_offset;       // byte offset from shm base to InterfaceMeta
-    uint8_t  _reserved[40];
-};
-static_assert(sizeof(InterfaceDesc) == 128, "InterfaceDesc must be exactly 128 bytes");
-
-struct RecordHeader {
-    uint8_t   record_counter;
-    uint8_t   _reserved[7];
-    uint64_t  tx_timestamp_ns;
-};
-static_assert(sizeof(RecordHeader) == 16, "RecordHeader must be exactly 16 bytes");
-
-struct alignas(64) InterfaceMeta {
-    std::atomic<uint32_t> write_index;    // offset 0
-    std::atomic<uint32_t> read_index;     // offset 4
-    std::atomic<uint64_t> session_id;     // offset 8 — per-interface: incremented by Owner on restart
-    uint8_t               _padding[48];   // offset 16 — reserved for future use
-};
-static_assert(sizeof(InterfaceMeta) == 64, "InterfaceMeta must be exactly 64 bytes");
-
-// Description of an interface known at compile-time (from generated code)
-struct InterfaceDef {
+// Description of an attribute known at compile-time (from generated code)
+struct AttributeDef {
     const char* name;
     uint32_t    max_records;
     uint32_t    record_size;
     uint32_t    record_align;
 };
 
+// Auto-configured service descriptor emitted by code generator.
+// Bundles the shm name, attribute definitions, count, and total size
+// into a single constexpr struct for use with Provider and Consumer.
+struct ServiceConfig {
+    const char*          shm_name;       // e.g., "/lpipe_hvac"
+    const AttributeDef*  defs;           // attribute definitions
+    uint32_t             count;          // number of attributes
+    uint64_t             total_size;     // total shared memory size
+};
+
 // Lock-free assertions — build must fail if atomics are not lock-free
 static_assert(std::atomic<uint32_t>::is_always_lock_free,
     "lpipe requires lock-free std::atomic<uint32_t>");
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
-    "lpipe requires lock-free std::atomic<uint64_t> (session_id on 64-bit platforms)");
+    "lpipe requires lock-free std::atomic<uint64_t>");
 static_assert(std::atomic<uint8_t>::is_always_lock_free,
     "lpipe requires lock-free std::atomic<uint8_t>");
 

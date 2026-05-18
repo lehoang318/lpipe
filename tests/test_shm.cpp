@@ -1,5 +1,4 @@
-#include "lpipe/shm.hpp"
-#include "lpipe/common.hpp"
+#include "lpipe/internal.hpp"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -47,7 +46,7 @@ static const char* unique_name() {
 // -----------------------------------------------------------------
 static void cleanup_shm(const char* name, size_t size = 4096) {
     try {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::Recreate);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::Recreate);
         // Recreate sets should_unlink_=true, so the segment is unlinked on destruction
     } catch (...) {
         // Ignore cleanup errors
@@ -63,7 +62,7 @@ static void test_create_open_persist() {
 
     // Create with CreateOnly (does not own — no unlink on destruction)
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
         if (shm.will_unlink()) {
             throw std::runtime_error("expected will_unlink() == false for CreateOnly");
         }
@@ -82,7 +81,7 @@ static void test_create_open_persist() {
 
     // Reopen with OpenOnly
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::OpenOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::OpenOnly);
         if (shm.will_unlink()) {
             throw std::runtime_error("expected will_unlink() == false for OpenOnly");
         }
@@ -105,12 +104,12 @@ static void test_create_only_exclusive() {
     const size_t size = 4096;
 
     // First create succeeds
-    lpipe::ShmRegion shm1(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+    lpipe::internal::ShmRegion shm1(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
 
     // Second create must throw
     bool threw = false;
     try {
-        lpipe::ShmRegion shm2(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+        lpipe::internal::ShmRegion shm2(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
     } catch (const std::runtime_error&) {
         threw = true;
     }
@@ -131,7 +130,7 @@ static void test_create_or_open() {
     bool created = false;
 
     // First call: should create. Keep alive while second opens.
-    lpipe::ShmRegion shm1(name, size, lpipe::ShmRegion::Mode::CreateOrOpen, &created);
+    lpipe::internal::ShmRegion shm1(name, size, lpipe::internal::ShmRegion::Mode::CreateOrOpen, &created);
     if (!created) {
         throw std::runtime_error("expected created=true on first CreateOrOpen");
     }
@@ -142,7 +141,7 @@ static void test_create_or_open() {
 
     // Second call: should open existing (shm1 still alive, not yet unlinked)
     {
-        lpipe::ShmRegion shm2(name, size, lpipe::ShmRegion::Mode::CreateOrOpen, &created);
+        lpipe::internal::ShmRegion shm2(name, size, lpipe::internal::ShmRegion::Mode::CreateOrOpen, &created);
         if (created) {
             throw std::runtime_error("expected created=false on second CreateOrOpen");
         }
@@ -158,7 +157,7 @@ static void test_create_or_open() {
 
     // Third call: should also open existing (without out_created ptr)
     {
-        lpipe::ShmRegion shm3(name, size, lpipe::ShmRegion::Mode::CreateOrOpen);
+        lpipe::internal::ShmRegion shm3(name, size, lpipe::internal::ShmRegion::Mode::CreateOrOpen);
         if (shm3.will_unlink()) {
             throw std::runtime_error("expected will_unlink() == false on third open");
         }
@@ -175,13 +174,13 @@ static void test_recreate() {
 
     // Create and write data
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
         std::memset(shm.data(), 0xFF, size);
     }
 
     // Recreate — should zero the region
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::Recreate);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::Recreate);
         if (!shm.will_unlink()) {
             throw std::runtime_error("expected will_unlink() after Recreate");
         }
@@ -204,7 +203,7 @@ static void test_byte_range_lock() {
     const size_t size = 4096;
 
     // Parent creates and acquires lock on range [0, 64)
-    lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+    lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
 
     // Lock range [0, 64)
     if (!shm.acquire_byte_range_lock(0, 64)) {
@@ -219,7 +218,7 @@ static void test_byte_range_lock() {
     if (pid == 0) {
         // ---- CHILD ----
         // Try to lock same range [0, 64) — must fail
-        lpipe::ShmRegion child_shm(name, size, lpipe::ShmRegion::Mode::OpenOnly);
+        lpipe::internal::ShmRegion child_shm(name, size, lpipe::internal::ShmRegion::Mode::OpenOnly);
         bool same_range = child_shm.acquire_byte_range_lock(0, 64);
         if (same_range) {
             // Child should NOT be able to acquire same range
@@ -267,7 +266,7 @@ static void test_openonly_nonexistent() {
     // Name does not exist (we never created it with this name)
     bool threw = false;
     try {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::OpenOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::OpenOnly);
     } catch (const std::runtime_error&) {
         threw = true;
     }
@@ -284,13 +283,13 @@ static void test_move_semantics() {
     const size_t size = 4096;
 
     // Use CreateOrOpen so that freshly created segment sets will_unlink() == true
-    lpipe::ShmRegion shm1(name, size, lpipe::ShmRegion::Mode::CreateOrOpen);
+    lpipe::internal::ShmRegion shm1(name, size, lpipe::internal::ShmRegion::Mode::CreateOrOpen);
     void* orig_data = shm1.data();
     int orig_fd = shm1.fd();
     size_t orig_size = shm1.size();
 
     // Move construct
-    lpipe::ShmRegion shm2(std::move(shm1));
+    lpipe::internal::ShmRegion shm2(std::move(shm1));
 
     // shm1 should be in empty state
     if (shm1.data() != nullptr) {
@@ -321,7 +320,7 @@ static void test_move_semantics() {
     }
 
     // Move assign
-    lpipe::ShmRegion shm3(name, size, lpipe::ShmRegion::Mode::CreateOrOpen);
+    lpipe::internal::ShmRegion shm3(name, size, lpipe::internal::ShmRegion::Mode::CreateOrOpen);
     shm3 = std::move(shm2);
 
     // shm2 should be in empty state
@@ -348,7 +347,7 @@ static void test_cloexec() {
     const char* name = unique_name();
     const size_t size = 4096;
 
-    lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+    lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -362,7 +361,7 @@ static void test_cloexec() {
         // The real test is: the parent's fd is closed in the child,
         // but we can verify by checking that shm_open with O_RDWR
         // succeeds (creates a new fd).
-        lpipe::ShmRegion child_shm(name, size, lpipe::ShmRegion::Mode::OpenOnly);
+        lpipe::internal::ShmRegion child_shm(name, size, lpipe::internal::ShmRegion::Mode::OpenOnly);
         // If we get here, the child was able to open the shm on its own
         _exit(0);
     }
@@ -386,7 +385,7 @@ static void test_lock_release_on_close() {
 
     // Create, lock, close
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::CreateOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::CreateOnly);
         if (!shm.acquire_byte_range_lock(0, 64)) {
             throw std::runtime_error("failed to acquire lock initially");
         }
@@ -395,7 +394,7 @@ static void test_lock_release_on_close() {
 
     // Reopen and lock same range — must succeed
     {
-        lpipe::ShmRegion shm(name, size, lpipe::ShmRegion::Mode::OpenOnly);
+        lpipe::internal::ShmRegion shm(name, size, lpipe::internal::ShmRegion::Mode::OpenOnly);
         bool locked = shm.acquire_byte_range_lock(0, 64);
         if (!locked) {
             throw std::runtime_error("lock was not released after close");

@@ -17,9 +17,7 @@
 //   min, median (p50), p99, max latency in nanoseconds.
 // ==========================================================================
 
-#include "lpipe/common.hpp"
-#include "lpipe/error.hpp"
-#include "lpipe/circular_buffer.hpp"
+#include "lpipe/internal.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -52,11 +50,11 @@ static_assert(sizeof(MediumRecord) == 64, "medium record must be 64 bytes");
 static_assert(sizeof(LargeRecord)  == 4096, "large record must be 4096 bytes");
 
 static constexpr uint32_t kSmallRecordSize  =
-    static_cast<uint32_t>(sizeof(lpipe::RecordHeader) + sizeof(SmallRecord));
+    static_cast<uint32_t>(sizeof(lpipe::internal::RecordHeader) + sizeof(SmallRecord));
 static constexpr uint32_t kMediumRecordSize =
-    static_cast<uint32_t>(sizeof(lpipe::RecordHeader) + sizeof(MediumRecord));
+    static_cast<uint32_t>(sizeof(lpipe::internal::RecordHeader) + sizeof(MediumRecord));
 static constexpr uint32_t kLargeRecordSize  =
-    static_cast<uint32_t>(sizeof(lpipe::RecordHeader) + sizeof(LargeRecord));
+    static_cast<uint32_t>(sizeof(lpipe::internal::RecordHeader) + sizeof(LargeRecord));
 
 // -----------------------------------------------------------------
 // Shared memory setup (MAP_SHARED | MAP_ANONYMOUS, no shm_open needed)
@@ -64,7 +62,7 @@ static constexpr uint32_t kLargeRecordSize  =
 struct BenchShm {
     void*        base   = nullptr;
     size_t       size   = 0;
-    lpipe::InterfaceMeta* meta = nullptr;
+    lpipe::internal::AttributeMeta* meta = nullptr;
 
     bool init(size_t total_size, uint32_t record_size, uint32_t max_records) {
         size = total_size;
@@ -82,14 +80,14 @@ struct BenchShm {
         size_t data_size = static_cast<size_t>(record_size) * max_records;
         // Align meta to cache-line boundary
         size_t meta_offset = (data_size + 63) & ~static_cast<size_t>(63);
-        if (meta_offset + sizeof(lpipe::InterfaceMeta) > size) {
+        if (meta_offset + sizeof(lpipe::internal::AttributeMeta) > size) {
             fprintf(stderr, "meta_offset out of bounds\n");
             return false;
         }
-        meta = reinterpret_cast<lpipe::InterfaceMeta*>(
+        meta = reinterpret_cast<lpipe::internal::AttributeMeta*>(
             static_cast<uint8_t*>(base) + meta_offset);
         // Placement-new to initialize atomics
-        new (meta) lpipe::InterfaceMeta{};
+        new (meta) lpipe::internal::AttributeMeta{};
         return true;
     }
 
@@ -110,7 +108,7 @@ static void bench_latency(const char* label, uint32_t record_size) {
     // Allocate shared memory
     size_t data_size = static_cast<size_t>(record_size) * kMaxRecords;
     size_t meta_offset = (data_size + 63) & ~static_cast<size_t>(63);
-    size_t total_size = meta_offset + sizeof(lpipe::InterfaceMeta);
+    size_t total_size = meta_offset + sizeof(lpipe::internal::AttributeMeta);
 
     BenchShm shm;
     if (!shm.init(total_size, record_size, kMaxRecords)) {
@@ -118,7 +116,7 @@ static void bench_latency(const char* label, uint32_t record_size) {
         return;
     }
 
-    lpipe::TypedCircularBuffer<T> buf(shm.base, shm.meta,
+    lpipe::internal::TypedCircularBuffer<T> buf(shm.base, shm.meta,
                                        kMaxRecords, record_size);
 
     // Latency storage

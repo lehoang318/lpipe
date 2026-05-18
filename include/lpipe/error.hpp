@@ -6,7 +6,7 @@ namespace lpipe {
 
 enum class Error : int32_t {
     Ok              =  0,
-    BufferFull      = -1,
+    BufferFull      = -1,     // Retained for API compatibility; never returned in losing mode
     BufferEmpty     = -2,
     // -3 gap (was NotReady, removed)
     CounterMismatch = -4,
@@ -14,11 +14,11 @@ enum class Error : int32_t {
     ShmOpenFailed   = -11,
     ShmTruncFailed  = -12,
     ShmMapFailed    = -13,
-    ShmLockFailed   = -14,   // fcntl lock failure (another Owner exists for this shm)
+    ShmLockFailed   = -14,   // fcntl lock failure (another Provider exists for this shm)
     InvalidArg      = -20,
     InvalidLayout   = -21,
-    LayoutMismatch  = -22,   // InterfaceDesc mismatch between endpoints
-    AccessDenied    = -30,   // Reader attempted to write
+    LayoutMismatch  = -22,   // AttributeDesc mismatch between endpoints
+    AccessDenied    = -30,   // Consumer attempted to write
 };
 
 inline const char* error_string(Error e) {
@@ -35,7 +35,7 @@ inline const char* error_string(Error e) {
         case Error::InvalidArg:      return "Invalid argument";
         case Error::InvalidLayout:   return "Invalid layout";
         case Error::LayoutMismatch:  return "Layout mismatch";
-        case Error::AccessDenied:    return "Access denied (Reader cannot write)";
+        case Error::AccessDenied:    return "Access denied (Consumer cannot write)";
     }
     return "Unknown error";
 }

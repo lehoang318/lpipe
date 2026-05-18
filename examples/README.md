@@ -5,19 +5,19 @@ Each process serves a specific ECU role in a simplified vehicle architecture.
 
 ## Process Roles
 
-| Process | Config Owner | Interfaces Written | Role |
-|---------|-------------|-------------------|------|
-| `bcm_example` | hvac (Body Control Module) | temperature, humidity, air_quality | Owner |
-| `esp_example` | ego (Electronic Stability Program) | wheel_speeds, brake_states | Owner |
-| `ivi_example` | — | — | Reader (both configs) |
+| Process | Config Provider | Attributes Written | Role |
+|---------|----------------|-------------------|------|
+| `bcm_example` | hvac (Body Control Module) | temperature, humidity, air_quality | Provider |
+| `esp_example` | ego (Electronic Stability Program) | wheel_speeds, brake_states | Provider |
+| `ivi_example` | — | — | Consumer (both configs) |
 
 ## Interaction Flow
 
 ```mermaid
 sequenceDiagram
-    participant BCM as bcm_example (Owner: hvac)
-    participant ESP as esp_example (Owner: ego)
-    participant IVI as ivi_example (Reader)
+    participant BCM as bcm_example (Provider: hvac)
+    participant ESP as esp_example (Provider: ego)
+    participant IVI as ivi_example (Consumer)
 
     Note over BCM: Creates /lpipe_hvac shm
     Note over ESP: Creates /lpipe_ego shm
@@ -36,8 +36,6 @@ sequenceDiagram
         IVI->>ESP: read wheel_speeds, brake_states
         IVI-->>IVI: Print timestamped data to stdout
     end
-
-    Note over BCM,ESP,IVI: All processes exit cleanly on SIGINT/SIGTERM
 ```
 
 ## Build
@@ -57,23 +55,23 @@ The executables will be at:
 
 ## Run
 
-**Start the Owner processes first** — they create the shared memory regions.
+**Start the Provider processes first** — they create the shared memory regions.
 
-### Terminal 1 — BCM (HVAC Owner)
+### Terminal 1 — BCM (HVAC Provider)
 
 ```bash
 cd build
 ./examples/bcm_example
 ```
 
-### Terminal 2 — ESP (EGO Owner)
+### Terminal 2 — ESP (EGO Provider)
 
 ```bash
 cd build
 ./examples/esp_example
 ```
 
-### Terminal 3 — IVI (Reader)
+### Terminal 3 — IVI (Consumer)
 
 ```bash
 cd build
@@ -116,11 +114,11 @@ Each line format:
 
 ## How It Works
 
-1. **BCM** creates `/lpipe_hvac` shared memory as Owner of the hvac config (3 interfaces). It writes temperature (sinusoidal 18–28°C), humidity (cosine 30–70%), and air_quality (0–500 AQI) every 100ms.
+1. **BCM** creates `/lpipe_hvac` shared memory as Provider of the hvac config (3 attributes). It writes temperature (sinusoidal 18–28°C), humidity (cosine 30–70%), and air_quality (0–500 AQI) every 100ms.
 
-2. **ESP** creates `/lpipe_ego` shared memory as Owner of the ego config (2 interfaces). It writes wheel_speeds (4x float32 with per-wheel variations) and brake_states (4x uint8 alternating pattern) every 50ms.
+2. **ESP** creates `/lpipe_ego` shared memory as Provider of the ego config (2 attributes). It writes wheel_speeds (4x float32 with per-wheel variations) and brake_states (4x uint8 alternating pattern) every 50ms.
 
-3. **IVI** opens both shared memory regions as a Reader. It polls all 5 interfaces in a loop, printing data to stdout with timestamps. When no data is available on any interface, it sleeps for 10ms before retrying.
+3. **IVI** opens both shared memory regions as a Consumer. It polls all 5 attributes in a loop, printing data to stdout with timestamps. When no data is available on any attribute, it sleeps for 10ms before retrying.
 
 4. **BufferFull handling**: Both Owner processes check `write()` return values and log a warning to stderr if a buffer is full, demonstrating proper backpressure handling.
 
@@ -130,15 +128,15 @@ Each line format:
 
 | File | Description |
 |------|-------------|
-| `bcm_example.cpp` | BCM: Owner of hvac config — writes temperature, humidity, air_quality |
-| `esp_example.cpp` | ESP: Owner of ego config — writes wheel_speeds, brake_states |
-| `ivi_example.cpp` | IVI: Reader of both hvac and ego — polls and prints data |
+| `bcm_example.cpp` | BCM: Provider of hvac config — writes temperature, humidity, air_quality |
+| `esp_example.cpp` | ESP: Provider of ego config — writes wheel_speeds, brake_states |
+| `ivi_example.cpp` | IVI: Consumer of both hvac and ego — polls and prints data |
 | `CMakeLists.txt` | Build targets for all three examples |
 
 ## Configuration
 
 The examples use two independent config files:
-- `config/hvac.json` — defines `temperature` (float32), `humidity` (float32), `air_quality` (uint32)
-- `config/ego.json` — defines `wheel_speeds` (4× float32), `brake_states` (4× uint8)
+- `examples/config/hvac.json` — defines `temperature` (float32), `humidity` (float32), `air_quality` (uint32)
+- `examples/config/ego.json` — defines `wheel_speeds` (4× float32), `brake_states` (4× uint8)
 
 Each config generates its own namespace and umbrella header, allowing the IVI to include both in the same translation unit without collisions.

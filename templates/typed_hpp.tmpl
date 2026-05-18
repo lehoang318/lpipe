@@ -1,0 +1,46 @@
+#pragma once
+
+#include "lpipe/internal.hpp"
+#include "lpipe/error.hpp"
+#include <memory>
+#include "${layout_include}"          // for kServiceConfig
+${attribute_includes}
+
+namespace ${namespace} {
+
+class Provider {
+public:
+    // Default constructor — uses the module's own kServiceConfig
+    Provider() : owned_(std::make_unique<lpipe::internal::Provider>(kServiceConfig)),
+                 provider_(owned_.get()) {}
+
+    // Non-owning reference constructor — for testing (internal object must outlive wrapper)
+    explicit Provider(lpipe::internal::Provider& p) : provider_(&p) {}
+
+${provider_write_methods}
+${provider_read_methods}
+${provider_read_ptr_methods}
+
+private:
+    std::unique_ptr<lpipe::internal::Provider> owned_;
+    lpipe::internal::Provider* provider_;
+};
+
+class Consumer {
+public:
+    // Default constructor — uses the module's own kServiceConfig
+    Consumer() : owned_(std::make_unique<lpipe::internal::Consumer>(kServiceConfig)),
+                 consumer_(owned_.get()) {}
+
+    // Non-owning reference constructor — for testing (internal object must outlive wrapper)
+    explicit Consumer(lpipe::internal::Consumer& c) : consumer_(&c) {}
+
+${consumer_read_methods}
+${consumer_read_ptr_methods}
+
+private:
+    std::unique_ptr<lpipe::internal::Consumer> owned_;
+    lpipe::internal::Consumer* consumer_;
+};
+
+} // namespace ${namespace}

@@ -1,14 +1,16 @@
 #pragma once
 
 #include "lpipe/error.hpp"
-#include "lpipe/common.hpp"
+#include "internal_types.hpp"
 
 #include <cstring>
 #include <atomic>
 #include <thread>
 #include <ctime>
+#include <type_traits>
 
 namespace lpipe {
+namespace internal {
 
 template<typename T>
 class TypedCircularBuffer {
@@ -16,7 +18,7 @@ class TypedCircularBuffer {
     static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
 
 public:
-    TypedCircularBuffer(void* buffer_base, InterfaceMeta* meta,
+    TypedCircularBuffer(void* buffer_base, AttributeMeta* meta,
                         uint32_t max_records, uint32_t record_size) noexcept
         : buffer_base_(static_cast<uint8_t*>(buffer_base))
         , meta_(meta)
@@ -24,16 +26,12 @@ public:
         , record_size_(record_size)
     {}
 
-    // Non-blocking push. Returns BufferFull if no free slot.
+    // Non-blocking push. Always writes, overwriting oldest record if the
+    // buffer is logically full (losing / drop-oldest semantics). Never
+    // returns BufferFull.
     [[nodiscard]] Error try_push(const T& data, uint8_t& next_counter) {
-        // Load read_index to see how many slots are consumed
-        uint32_t ri = meta_->read_index.load(std::memory_order_acquire);
         uint32_t wi = meta_->write_index.load(std::memory_order_relaxed);
-
-        uint32_t free = max_records_ - (wi - ri);
-        if (free == 0) {
-            return Error::BufferFull;
-        }
+        // No free-space check — always write, overwriting oldest if needed.
 
         uint32_t slot = wi % max_records_;
         auto* hdr = reinterpret_cast<RecordHeader*>(buffer_base_ + slot * record_size_);
@@ -64,7 +62,12 @@ public:
         return Error::Ok;
     }
 
-    // Non-blocking pop. Returns BufferEmpty if no data, CounterMismatch if counter mismatch.
+    // Non-blocking pop. Returns BufferEmpty if no data, CounterMismatch if
+    // counter mismatch (genuine corruption or concurrent overwrite).
+    //
+    // If the Consumer has fallen behind (write_index - read_index > max_records),
+    // this method automatically skips to the oldest available record and
+    // re-synchronizes the counter — all within a single call.
     [[nodiscard]] Error try_pop(T& data, uint8_t& expected_counter,
                                 uint64_t* out_ts = nullptr,
                                 uint8_t*  out_counter = nullptr)
@@ -77,11 +80,24 @@ public:
             return Error::BufferEmpty;
         }
 
+        // Detect catch-up needed: Consumer fell behind, records were overwritten
+        uint32_t available = wi - ri;
+        if (available > max_records_) {
+            // Skip to the oldest still-available record
+            ri = wi - max_records_;
+            meta_->read_index.store(ri, std::memory_order_release);
+            // Pre-sync expected_counter from the catch-up slot's counter
+            uint32_t catchup_slot = ri % max_records_;
+            auto* catchup_hdr = reinterpret_cast<RecordHeader*>(
+                buffer_base_ + catchup_slot * record_size_);
+            expected_counter = (catchup_hdr->record_counter - 1) & 0xFF;
+        }
+
+        // Increment expected_counter, then compare with slot's counter
+        expected_counter = (expected_counter + 1) & 0xFF;
+
         uint32_t slot = ri % max_records_;
         auto* hdr = reinterpret_cast<RecordHeader*>(buffer_base_ + slot * record_size_);
-
-        // Increment expected_counter first (0→1 on first pop), then compare
-        expected_counter = (expected_counter + 1) & 0xFF;
 
         if (hdr->record_counter != expected_counter) {
             return Error::CounterMismatch;
@@ -103,13 +119,20 @@ public:
         return Error::Ok;
     }
 
-    // Blocking push — yields on BufferFull until success or unrecoverable error.
+    // Rvalue overloads (SFINAE-constrained to avoid shadowing const T&)
+    template<typename U = T, typename = std::enable_if_t<!std::is_lvalue_reference_v<U>>>
+    [[nodiscard]] Error try_push(T&& data, uint8_t& next_counter) {
+        return try_push(static_cast<const T&>(data), next_counter);
+    }
+
+    template<typename U = T, typename = std::enable_if_t<!std::is_lvalue_reference_v<U>>>
+    [[nodiscard]] Error push(T&& data, uint8_t& next_counter) {
+        return push(static_cast<const T&>(data), next_counter);
+    }
+
+    // Push — never blocks (always succeeds in losing / drop-oldest mode).
     [[nodiscard]] Error push(const T& data, uint8_t& next_counter) {
-        Error err;
-        while ((err = try_push(data, next_counter)) == Error::BufferFull) {
-            std::this_thread::yield();
-        }
-        return err;
+        return try_push(data, next_counter);
     }
 
     // Blocking pop — yields on BufferEmpty, returns immediately on CounterMismatch.
@@ -132,7 +155,8 @@ public:
     }
 
     [[nodiscard]] uint32_t free_slots() const noexcept {
-        return max_records_ - available();
+        uint32_t avail = available();
+        return avail >= max_records_ ? 0 : max_records_ - avail;
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -145,9 +169,10 @@ public:
 
 private:
     uint8_t*       buffer_base_;
-    InterfaceMeta* meta_;
+    AttributeMeta* meta_;
     uint32_t       max_records_;
     uint32_t       record_size_;
 };
 
+} // namespace internal
 } // namespace lpipe

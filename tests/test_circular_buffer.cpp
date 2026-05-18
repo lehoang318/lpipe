@@ -1,5 +1,4 @@
-#include "lpipe/circular_buffer.hpp"
-#include "lpipe/common.hpp"
+#include "lpipe/internal.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -49,7 +48,7 @@ static_assert(std::is_trivially_copyable_v<TestStruct>);
 struct TestBuffer {
     uint8_t*         raw;
     size_t           raw_size;
-    lpipe::InterfaceMeta* meta;
+    lpipe::internal::AttributeMeta* meta;
     uint8_t*         slots_base;
     uint32_t         max_records;
     uint32_t         record_size;
@@ -58,11 +57,11 @@ struct TestBuffer {
         : max_records(nrecords)
         , record_size(rec_size)
     {
-        // Allocate: InterfaceMeta + nrecords * record_size, page-aligned
-        size_t meta_size = sizeof(lpipe::InterfaceMeta);
-        size_t align = 64;  // align InterfaceMeta to 64 bytes
+        // Allocate: AttributeMeta + nrecords * record_size, page-aligned
+        size_t meta_size = sizeof(lpipe::internal::AttributeMeta);
+        size_t align = 64;  // align AttributeMeta to 64 bytes
         size_t meta_offset = 0;
-        // Ensure meta_offset is aligned to 64
+        // Ensure meta_offset is aligned to 64 (AttributeMeta alignment)
         if (meta_offset % align != 0) {
             meta_offset += align - (meta_offset % align);
         }
@@ -85,7 +84,7 @@ struct TestBuffer {
         }
         std::memset(raw, 0, raw_size);
 
-        meta = reinterpret_cast<lpipe::InterfaceMeta*>(raw + meta_offset);
+        meta = reinterpret_cast<lpipe::internal::AttributeMeta*>(raw + meta_offset);
         slots_base = raw + data_offset;
     }
 
@@ -93,8 +92,8 @@ struct TestBuffer {
         munmap(raw, raw_size);
     }
 
-    lpipe::TypedCircularBuffer<TestStruct> make_buffer() {
-        return lpipe::TypedCircularBuffer<TestStruct>(
+    lpipe::internal::TypedCircularBuffer<TestStruct> make_buffer() {
+        return lpipe::internal::TypedCircularBuffer<TestStruct>(
             slots_base, meta, max_records, record_size);
     }
 };
@@ -104,7 +103,7 @@ struct TestBuffer {
 // -----------------------------------------------------------------
 static void test_push_pop_one() {
     constexpr uint32_t MAX_RECORDS = 16;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -141,32 +140,24 @@ static void test_push_pop_one() {
 }
 
 // -----------------------------------------------------------------
-// Test 2: Push max_records records, then try_push returns BufferFull
+// Test 2: Push beyond capacity — verify all succeed (no BufferFull)
 // -----------------------------------------------------------------
-static void test_buffer_full() {
+static void test_provider_always_writes() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
     uint8_t next_counter = 0;
 
-    // Push MAX_RECORDS
-    for (uint32_t i = 0; i < MAX_RECORDS; i++) {
-        TestStruct s{i, static_cast<double>(i), "full"};
+    // Push MAX_RECORDS * 2 — all should succeed (overwriting oldest)
+    for (uint32_t i = 0; i < MAX_RECORDS * 2; i++) {
+        TestStruct s{i, static_cast<double>(i), "always"};
         lpipe::Error err = buf.try_push(s, next_counter);
         if (err != lpipe::Error::Ok) {
             throw std::runtime_error("try_push failed at " + std::to_string(i) +
                                      ": " + lpipe::error_string(err));
         }
-    }
-
-    // Next try_push should be full
-    TestStruct s{99, 99.0, "overflow"};
-    lpipe::Error err = buf.try_push(s, next_counter);
-    if (err != lpipe::Error::BufferFull) {
-        throw std::runtime_error("expected BufferFull, got " +
-                                 std::string(lpipe::error_string(err)));
     }
 }
 
@@ -175,7 +166,7 @@ static void test_buffer_full() {
 // -----------------------------------------------------------------
 static void test_buffer_empty() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -208,7 +199,7 @@ static void test_buffer_empty() {
 // -----------------------------------------------------------------
 static void test_wrap_around() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -283,7 +274,7 @@ static void test_wrap_around() {
 // -----------------------------------------------------------------
 static void test_counter_mismatch() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -298,7 +289,7 @@ static void test_counter_mismatch() {
     }
 
     // Manually corrupt the record_counter in the buffer
-    auto* hdr = reinterpret_cast<lpipe::RecordHeader*>(tb.slots_base + 0 * REC_SIZE);
+    auto* hdr = reinterpret_cast<lpipe::internal::RecordHeader*>(tb.slots_base + 0 * REC_SIZE);
     hdr->record_counter = 99;  // corrupt
 
     // Pop should detect mismatch
@@ -321,7 +312,7 @@ static void test_counter_mismatch() {
 // -----------------------------------------------------------------
 static void test_blocking_pop_mismatch() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -336,7 +327,7 @@ static void test_blocking_pop_mismatch() {
     }
 
     // Corrupt counter
-    auto* hdr = reinterpret_cast<lpipe::RecordHeader*>(tb.slots_base + 0 * REC_SIZE);
+    auto* hdr = reinterpret_cast<lpipe::internal::RecordHeader*>(tb.slots_base + 0 * REC_SIZE);
     hdr->record_counter = 77;
 
     // Blocking pop should return CounterMismatch immediately (not spin forever)
@@ -353,7 +344,7 @@ static void test_blocking_pop_mismatch() {
 // -----------------------------------------------------------------
 static void test_timestamp_monotonic() {
     constexpr uint32_t MAX_RECORDS = 16;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -390,7 +381,7 @@ static void test_timestamp_monotonic() {
 // -----------------------------------------------------------------
 static void test_counter_initialization() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf = tb.make_buffer();
@@ -433,7 +424,7 @@ static void test_counter_initialization() {
 // -----------------------------------------------------------------
 static void test_two_buffers_same_memory() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
     auto buf1 = tb.make_buffer();
@@ -478,14 +469,14 @@ static void test_two_buffers_same_memory() {
 }
 
 // -----------------------------------------------------------------
-// Test 10: session_id field in InterfaceMeta
+// Test 10: session_id field in AttributeMeta
 // -----------------------------------------------------------------
 static void test_session_id_atomic() {
     constexpr uint32_t MAX_RECORDS = 8;
-    constexpr uint32_t REC_SIZE = sizeof(lpipe::RecordHeader) + sizeof(TestStruct);
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
     TestBuffer tb(MAX_RECORDS, REC_SIZE);
 
-    lpipe::InterfaceMeta* meta = tb.meta;
+    lpipe::internal::AttributeMeta* meta = tb.meta;
 
     // Default values should be 0
     if (meta->session_id.load() != 0) {
@@ -509,13 +500,13 @@ static void test_session_id_atomic() {
 }
 
 // -----------------------------------------------------------------
-// Test 11: owner_pid and initialized in ShmHeader
+// Test 11: provider_pid and initialized in ShmHeader
 // -----------------------------------------------------------------
 static void test_shm_header_fields() {
-    lpipe::ShmHeader hdr{};
+    lpipe::internal::ShmHeader hdr{};
 
-    if (hdr.owner_pid != 0) {
-        throw std::runtime_error("owner_pid should default to 0");
+    if (hdr.provider_pid != 0) {
+        throw std::runtime_error("provider_pid should default to 0");
     }
     if (hdr.initialized != 0) {
         throw std::runtime_error("initialized should default to 0");
@@ -525,21 +516,21 @@ static void test_shm_header_fields() {
     }
 
     // Set fields
-    hdr.magic = lpipe::LPIPE_MAGIC;
-    hdr.version = lpipe::LPIPE_VERSION;
-    hdr.interface_count = 2;
+    hdr.magic = lpipe::internal::LPIPE_MAGIC;
+    hdr.version = lpipe::internal::LPIPE_VERSION;
+    hdr.attribute_count = 2;
     hdr.initialized = 1;
     hdr.total_size = 65536;
-    hdr.owner_pid = static_cast<uint32_t>(getpid());
+    hdr.provider_pid = static_cast<uint32_t>(getpid());
 
-    if (hdr.magic != lpipe::LPIPE_MAGIC) {
+    if (hdr.magic != lpipe::internal::LPIPE_MAGIC) {
         throw std::runtime_error("magic not set correctly");
     }
-    if (hdr.version != lpipe::LPIPE_VERSION) {
+    if (hdr.version != lpipe::internal::LPIPE_VERSION) {
         throw std::runtime_error("version not set correctly");
     }
-    if (hdr.interface_count != 2) {
-        throw std::runtime_error("interface_count not set correctly");
+    if (hdr.attribute_count != 2) {
+        throw std::runtime_error("attribute_count not set correctly");
     }
     if (hdr.initialized != 1) {
         throw std::runtime_error("initialized not set correctly");
@@ -547,8 +538,317 @@ static void test_shm_header_fields() {
     if (hdr.total_size != 65536) {
         throw std::runtime_error("total_size not set correctly");
     }
-    if (hdr.owner_pid != static_cast<uint32_t>(getpid())) {
-        throw std::runtime_error("owner_pid not set correctly");
+    if (hdr.provider_pid != static_cast<uint32_t>(getpid())) {
+        throw std::runtime_error("provider_pid not set correctly");
+    }
+}
+
+// =================================================================
+// Iteration 1: Losing ring buffer tests
+// =================================================================
+
+// -----------------------------------------------------------------
+// Test la: Provider always writes (push beyond capacity succeeds)
+// -----------------------------------------------------------------
+static void test_overwrite_detection() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+
+    // Fill buffer
+    for (uint32_t i = 0; i < MAX_RECORDS; i++) {
+        TestStruct s{i, 0.0, "fill"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("fill push failed at " + std::to_string(i));
+        }
+    }
+
+    // Push one more (overwrites oldest)
+    {
+        TestStruct s{99, 0.0, "over"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("overwrite push failed");
+        }
+    }
+
+    // Verify write_index - read_index > max_records
+    uint32_t avail = buf.available();
+    if (avail <= MAX_RECORDS) {
+        throw std::runtime_error("expected available > max_records, got " +
+                                 std::to_string(avail));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test lc: Consumer catch-up — verify only last max_records are readable
+// -----------------------------------------------------------------
+static void test_consumer_catch_up() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS + 10 records
+    constexpr uint32_t EXTRA = 10;
+    for (uint32_t i = 0; i < MAX_RECORDS + EXTRA; i++) {
+        TestStruct s{i, static_cast<double>(i), "catchup"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("push failed at " + std::to_string(i));
+        }
+    }
+
+    // Pop all — should get exactly MAX_RECORDS records (EXTRA were overwritten)
+    uint32_t popped = 0;
+    while (true) {
+        TestStruct received{};
+        lpipe::Error err = buf.try_pop(received, expected_counter);
+        if (err == lpipe::Error::BufferEmpty) break;
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(popped) +
+                                     ": " + lpipe::error_string(err));
+        }
+        popped++;
+    }
+    if (popped != MAX_RECORDS) {
+        throw std::runtime_error("expected " + std::to_string(MAX_RECORDS) +
+                                 " records, got " + std::to_string(popped));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test ld: Counter sync after catch-up
+// -----------------------------------------------------------------
+static void test_counter_sync_after_catchup() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS + 5 records (first 5 will be overwritten)
+    for (uint32_t i = 0; i < MAX_RECORDS + 5; i++) {
+        TestStruct s{i, 0.0, "sync"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("push failed at " + std::to_string(i));
+        }
+    }
+
+    // Pop all and verify counters match
+    uint32_t popped = 0;
+    while (true) {
+        TestStruct received{};
+        uint8_t out_c = 0;
+        lpipe::Error err = buf.try_pop(received, expected_counter, nullptr, &out_c);
+        if (err == lpipe::Error::BufferEmpty) break;
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(popped) +
+                                     ": " + lpipe::error_string(err));
+        }
+        // Verify counter matches (record #popped+5 has counter popped+6 after catch-up)
+        // After catch-up: expected_counter is re-synced, then incremented before compare.
+        // All pops should succeed — CounterMismatch means sync failed.
+        popped++;
+    }
+    if (popped != MAX_RECORDS) {
+        throw std::runtime_error("expected " + std::to_string(MAX_RECORDS) +
+                                 " records, got " + std::to_string(popped));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test le: Catch-up in the middle (mixed push/pop)
+// -----------------------------------------------------------------
+static void test_catchup_middle() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS/2, pop MAX_RECORDS/4, push MAX_RECORDS, pop all
+    for (uint32_t i = 0; i < MAX_RECORDS / 2; i++) {
+        TestStruct s{i, 0.0, "mid"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("mid push failed at " + std::to_string(i));
+        }
+    }
+
+    for (uint32_t i = 0; i < MAX_RECORDS / 4; i++) {
+        TestStruct received{};
+        lpipe::Error err = buf.try_pop(received, expected_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("initial pop failed at " + std::to_string(i));
+        }
+    }
+
+    for (uint32_t i = 0; i < MAX_RECORDS; i++) {
+        TestStruct s{i + MAX_RECORDS, 0.0, "mid2"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("mid2 push failed at " + std::to_string(i));
+        }
+    }
+
+    // Pop all — first pop should catch up
+    uint32_t popped = 0;
+    while (true) {
+        TestStruct received{};
+        lpipe::Error err = buf.try_pop(received, expected_counter);
+        if (err == lpipe::Error::BufferEmpty) break;
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(popped) +
+                                     ": " + lpipe::error_string(err));
+        }
+        popped++;
+    }
+    // Should get MAX_RECORDS records (some were consumed, some overwritten)
+    if (popped != MAX_RECORDS) {
+        throw std::runtime_error("expected " + std::to_string(MAX_RECORDS) +
+                                 " records, got " + std::to_string(popped));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test lf: Empty after catch-up pop
+// -----------------------------------------------------------------
+static void test_empty_after_catchup() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS + 1 (one overwrite)
+    for (uint32_t i = 0; i < MAX_RECORDS + 1; i++) {
+        TestStruct s{i, 0.0, "empty"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("push failed at " + std::to_string(i));
+        }
+    }
+
+    // Pop all records (first triggers catch-up)
+    for (uint32_t i = 0; i < MAX_RECORDS; i++) {
+        TestStruct received{};
+        lpipe::Error err = buf.try_pop(received, expected_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(i) +
+                                     ": " + lpipe::error_string(err));
+        }
+    }
+
+    // Next pop should be empty
+    TestStruct received{};
+    lpipe::Error err = buf.try_pop(received, expected_counter);
+    if (err != lpipe::Error::BufferEmpty) {
+        throw std::runtime_error("expected BufferEmpty after catch-up drain, got " +
+                                 std::string(lpipe::error_string(err)));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test lg: Timestamp preserved on overwrite
+// -----------------------------------------------------------------
+static void test_timestamp_after_overwrite() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS + 1 (one overwrite), then pop and verify timestamps
+    for (uint32_t i = 0; i < MAX_RECORDS + 1; i++) {
+        TestStruct s{i, 0.0, "ts"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("push failed at " + std::to_string(i));
+        }
+    }
+
+    // Pop all and verify timestamps are non-zero
+    uint32_t popped = 0;
+    while (true) {
+        TestStruct received{};
+        uint64_t ts = 0;
+        lpipe::Error err = buf.try_pop(received, expected_counter, &ts);
+        if (err == lpipe::Error::BufferEmpty) break;
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(popped));
+        }
+        if (ts == 0) {
+            throw std::runtime_error("timestamp is zero at pop " +
+                                     std::to_string(popped));
+        }
+        popped++;
+    }
+    if (popped != MAX_RECORDS) {
+        throw std::runtime_error("expected " + std::to_string(MAX_RECORDS) +
+                                 " records, got " + std::to_string(popped));
+    }
+}
+
+// -----------------------------------------------------------------
+// Test lh: Provider read triggers catch-up (same buffer read after overwrite)
+// -----------------------------------------------------------------
+static void test_read_after_overwrite() {
+    constexpr uint32_t MAX_RECORDS = 8;
+    constexpr uint32_t REC_SIZE = sizeof(lpipe::internal::RecordHeader) + sizeof(TestStruct);
+    TestBuffer tb(MAX_RECORDS, REC_SIZE);
+
+    auto buf = tb.make_buffer();
+    uint8_t next_counter = 0;
+    uint8_t expected_counter = 0;
+
+    // Push MAX_RECORDS + 5 records (first 5 overwritten)
+    for (uint32_t i = 0; i < MAX_RECORDS + 5; i++) {
+        TestStruct s{i, static_cast<double>(i), "read"};
+        lpipe::Error err = buf.try_push(s, next_counter);
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("push failed at " + std::to_string(i));
+        }
+    }
+
+    // Read all — first read triggers catch-up, returns oldest available
+    // which is record #5 (the 6th push, 0-indexed). First 5 overwritten.
+    uint32_t popped = 0;
+    uint32_t expected_id = 5; // oldest available after 5 overwrites
+    while (true) {
+        TestStruct received{};
+        lpipe::Error err = buf.try_pop(received, expected_counter);
+        if (err == lpipe::Error::BufferEmpty) break;
+        if (err != lpipe::Error::Ok) {
+            throw std::runtime_error("pop failed at " + std::to_string(popped));
+        }
+        if (received.id != expected_id) {
+            throw std::runtime_error("data mismatch at pop " + std::to_string(popped) +
+                                     ": expected " + std::to_string(expected_id) +
+                                     " got " + std::to_string(received.id));
+        }
+        expected_id++;
+        popped++;
+    }
+    if (popped != MAX_RECORDS) {
+        throw std::runtime_error("expected " + std::to_string(MAX_RECORDS) +
+                                 " records, got " + std::to_string(popped));
     }
 }
 
@@ -558,17 +858,25 @@ static void test_shm_header_fields() {
 int main() {
     fprintf(stderr, "=== test_circular_buffer ===\n");
 
-    TEST("Push one / pop one")               { test_push_pop_one(); } ENDTEST();
-    TEST("Buffer full detection")            { test_buffer_full(); } ENDTEST();
-    TEST("Buffer empty detection")           { test_buffer_empty(); } ENDTEST();
-    TEST("Wrap-around push/pop")             { test_wrap_around(); } ENDTEST();
-    TEST("Counter mismatch detection")       { test_counter_mismatch(); } ENDTEST();
-    TEST("Blocking pop returns mismatch")    { test_blocking_pop_mismatch(); } ENDTEST();
-    TEST("Timestamp non-zero and monotonic") { test_timestamp_monotonic(); } ENDTEST();
-    TEST("Counter initialization 0→1")       { test_counter_initialization(); } ENDTEST();
-    TEST("Two buffers same memory")          { test_two_buffers_same_memory(); } ENDTEST();
-    TEST("session_id atomic field")          { test_session_id_atomic(); } ENDTEST();
-    TEST("ShmHeader fields")                 { test_shm_header_fields(); } ENDTEST();
+    TEST("Push one / pop one")                   { test_push_pop_one(); } ENDTEST();
+    TEST("Provider always writes beyond capacity") { test_provider_always_writes(); } ENDTEST();
+    TEST("Buffer empty detection")               { test_buffer_empty(); } ENDTEST();
+    TEST("Wrap-around push/pop")                 { test_wrap_around(); } ENDTEST();
+    TEST("Counter mismatch detection")           { test_counter_mismatch(); } ENDTEST();
+    TEST("Blocking pop returns mismatch")        { test_blocking_pop_mismatch(); } ENDTEST();
+    TEST("Timestamp non-zero and monotonic")     { test_timestamp_monotonic(); } ENDTEST();
+    TEST("Counter initialization 0→1")           { test_counter_initialization(); } ENDTEST();
+    TEST("Two buffers same memory")              { test_two_buffers_same_memory(); } ENDTEST();
+    TEST("session_id atomic field")              { test_session_id_atomic(); } ENDTEST();
+    TEST("ShmHeader fields")                     { test_shm_header_fields(); } ENDTEST();
+    // Iteration 1 tests
+    TEST("Overwrite detection (avail > max)")    { test_overwrite_detection(); } ENDTEST();
+    TEST("Consumer catch-up (loses old records)") { test_consumer_catch_up(); } ENDTEST();
+    TEST("Counter sync after catch-up")          { test_counter_sync_after_catchup(); } ENDTEST();
+    TEST("Catch-up in the middle")               { test_catchup_middle(); } ENDTEST();
+    TEST("Empty after catch-up pop")             { test_empty_after_catchup(); } ENDTEST();
+    TEST("Timestamp preserved on overwrite")     { test_timestamp_after_overwrite(); } ENDTEST();
+    TEST("Read after overwrite (catch-up)")      { test_read_after_overwrite(); } ENDTEST();
 
     fprintf(stderr, "\n%d / %d tests passed\n", g_tests - g_failures, g_tests);
 

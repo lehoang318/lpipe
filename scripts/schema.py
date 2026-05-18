@@ -2,7 +2,7 @@
 """
 lpipe JSON Schema Validator
 
-Parses and validates lpipe interface configuration JSON files
+Parses and validates lpipe service attribute configuration JSON files
 according to the rules defined in architecture.md §8.2.
 Uses only Python standard library modules.
 """
@@ -19,10 +19,10 @@ from typing import Any, Dict, List, Optional
 SUPPORTED_TYPES = {"uint8", "uint32", "int32", "float32", "bytes"}
 FIXED_SIZE_TYPES = {"uint8", "uint32", "int32", "float32"}
 
-MAX_INTERFACES = 64
+MAX_ATTRIBUTES = 64
 MAX_RECORDS = 65536
 MAX_BYTES_SIZE = 65536
-MAX_INTERFACE_NAME_LEN = 63
+MAX_ATTRIBUTE_NAME_LEN = 63
 
 SIZEOF_MAP = {"uint8": 1, "uint32": 4, "int32": 4, "float32": 4}
 ALIGN_MAP = {"uint8": 1, "uint32": 4, "int32": 4, "float32": 4, "bytes": 1}
@@ -33,24 +33,24 @@ ALIGN_MAP = {"uint8": 1, "uint32": 4, "int32": 4, "float32": 4, "bytes": 1}
 
 
 @dataclass
-class Attribute:
+class Field:
     name: str
     type: str
     size: int = 0
 
 
 @dataclass
-class Interface:
+class Attribute:
     name: str
     max_records: int
-    attributes: List[Attribute] = field(default_factory=list)
+    fields: List[Field] = field(default_factory=list)
 
 
 @dataclass
 class Config:
     version: str
     name: str
-    interfaces: List[Interface] = field(default_factory=list)
+    attributes: List[Attribute] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ class Config:
 # ---------------------------------------------------------------------------
 
 # Valid C identifiers: [_a-zA-Z][_a-zA-Z0-9]* (plus we disallow leading underscore
-# for interface names to avoid reserved identifiers, but the spec says "valid C
+# for attribute names to avoid reserved identifiers, but the spec says "valid C
 # identifier" which includes leading underscore technically).
 # We'll use Python's str.isidentifier() which is broadly compatible with C
 # identifier rules for the ASCII subset, plus we check it's not empty and
@@ -90,8 +90,8 @@ def align_up(x: int, align: int) -> int:
     return (x + align - 1) // align * align
 
 
-def compute_struct_layout(attrs: list) -> tuple:
-    """Compute (total_size, alignment) for a list of Attributes.
+def compute_struct_layout(fields: List[Field]) -> tuple:
+    """Compute (total_size, alignment) for a list of Fields.
 
     Uses C-like struct layout rules:
       - Each field is placed at an offset aligned to its type alignment.
@@ -100,12 +100,12 @@ def compute_struct_layout(attrs: list) -> tuple:
     offset = 0
     max_align = 1
 
-    for attr in attrs:
-        a = ALIGN_MAP[attr.type]
-        if attr.type == "bytes":
-            s = attr.size
+    for fld in fields:
+        a = ALIGN_MAP[fld.type]
+        if fld.type == "bytes":
+            s = fld.size
         else:
-            s = SIZEOF_MAP[attr.type]
+            s = SIZEOF_MAP[fld.type]
 
         offset = align_up(offset, a)
         offset += s
@@ -147,139 +147,139 @@ def _check_name(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _check_interfaces_array(data: Dict[str, Any]) -> Optional[str]:
-    """Rule: interfaces must be a non-empty array."""
-    ifaces = data.get("interfaces")
-    if not isinstance(ifaces, list):
-        return "interfaces must be a non-empty array"
-    if len(ifaces) == 0:
-        return "interfaces must be a non-empty array"
-    if len(ifaces) > MAX_INTERFACES:
-        return f"Number of interfaces ({len(ifaces)}) exceeds maximum ({MAX_INTERFACES})"
+def _check_attributes_array(data: Dict[str, Any]) -> Optional[str]:
+    """Rule: attributes must be a non-empty array."""
+    attrs = data.get("attributes")
+    if not isinstance(attrs, list):
+        return "attributes must be a non-empty array"
+    if len(attrs) == 0:
+        return "attributes must be a non-empty array"
+    if len(attrs) > MAX_ATTRIBUTES:
+        return f"Number of attributes ({len(attrs)}) exceeds maximum ({MAX_ATTRIBUTES})"
     return None
 
 
-def _check_interface(iface_data: Any, seen_names: set) -> Optional[str]:
-    """Rule: interface is object with valid name, max_records, attributes."""
-    if not isinstance(iface_data, dict):
-        return "Each interface must be a JSON object"
+def _check_attribute(attr_data: Any, seen_names: set) -> Optional[str]:
+    """Rule: attribute is object with valid name, max_records, fields."""
+    if not isinstance(attr_data, dict):
+        return "Each attribute must be a JSON object"
 
     # name
-    name = iface_data.get("name")
+    name = attr_data.get("name")
     if not isinstance(name, str) or not name:
-        return "Interface name must be a non-empty string"
-    if len(name) > MAX_INTERFACE_NAME_LEN:
+        return "Attribute name must be a non-empty string"
+    if len(name) > MAX_ATTRIBUTE_NAME_LEN:
         return (
-            f"Interface name '{name}' is too long "
-            f"({len(name)} > {MAX_INTERFACE_NAME_LEN} characters)"
+            f"Attribute name '{name}' is too long "
+            f"({len(name)} > {MAX_ATTRIBUTE_NAME_LEN} characters)"
         )
     if not is_valid_c_identifier(name):
-        return f"Interface name '{name}' is not a valid C identifier"
+        return f"Attribute name '{name}' is not a valid C identifier"
     if name in seen_names:
-        return f"Duplicate interface name: '{name}'"
+        return f"Duplicate attribute name: '{name}'"
     seen_names.add(name)
 
     # max_records
-    max_rec = iface_data.get("max_records")
+    max_rec = attr_data.get("max_records")
     if not isinstance(max_rec, int) or isinstance(max_rec, bool):
-        return f"Interface '{name}': max_records must be an integer"
+        return f"Attribute '{name}': max_records must be an integer"
     if max_rec < 1 or max_rec > MAX_RECORDS:
         return (
-            f"Interface '{name}': max_records must be in [1, {MAX_RECORDS}], "
+            f"Attribute '{name}': max_records must be in [1, {MAX_RECORDS}], "
             f"got {max_rec}"
         )
 
-    # attributes
-    attrs = iface_data.get("attributes")
-    if not isinstance(attrs, list):
-        return f"Interface '{name}': attributes must be an array"
-    if len(attrs) == 0:
-        return f"Interface '{name}' has an empty attribute list"
+    # fields
+    fields = attr_data.get("fields")
+    if not isinstance(fields, list):
+        return f"Attribute '{name}': fields must be an array"
+    if len(fields) == 0:
+        return f"Attribute '{name}' has an empty field list"
 
     return None
 
 
-def _check_attributes(attrs: list, iface_name: str) -> Optional[str]:
-    """Check each attribute in an interface."""
-    seen_attr_names: set = set()
-    for attr_data in attrs:
-        err = _check_attribute(attr_data, iface_name, seen_attr_names)
+def _check_fields(fields: list, attr_name: str) -> Optional[str]:
+    """Check each field in an attribute."""
+    seen_field_names: set = set()
+    for fld_data in fields:
+        err = _check_field(fld_data, attr_name, seen_field_names)
         if err:
             return err
     return None
 
 
-def _check_attribute(attr_data: Any, iface_name: str,
-                     seen_attr_names: set) -> Optional[str]:
-    """Rule: attribute has valid name, type, and optional size."""
-    if not isinstance(attr_data, dict):
-        return f"Interface '{iface_name}': each attribute must be a JSON object"
+def _check_field(fld_data: Any, attr_name: str,
+                     seen_field_names: set) -> Optional[str]:
+    """Rule: field has valid name, type, and optional size."""
+    if not isinstance(fld_data, dict):
+        return f"Attribute '{attr_name}': each field must be a JSON object"
 
     # name
-    name = attr_data.get("name")
+    name = fld_data.get("name")
     if not isinstance(name, str) or not name:
-        return f"Interface '{iface_name}': attribute name must be a non-empty string"
+        return f"Attribute '{attr_name}': field name must be a non-empty string"
     if not is_valid_c_identifier(name):
         return (
-            f"Interface '{iface_name}': "
-            f"attribute name '{name}' is not a valid C identifier"
+            f"Attribute '{attr_name}': "
+            f"field name '{name}' is not a valid C identifier"
         )
-    if name in seen_attr_names:
+    if name in seen_field_names:
         return (
-            f"Interface '{iface_name}': "
-            f"duplicate attribute name '{name}'"
+            f"Attribute '{attr_name}': "
+            f"duplicate field name '{name}'"
         )
-    seen_attr_names.add(name)
+    seen_field_names.add(name)
 
     # type
-    attr_type = attr_data.get("type")
-    if not isinstance(attr_type, str) or not attr_type:
+    field_type = fld_data.get("type")
+    if not isinstance(field_type, str) or not field_type:
         return (
-            f"Interface '{iface_name}', attribute '{name}': "
+            f"Attribute '{attr_name}', field '{name}': "
             f"type must be a non-empty string"
         )
-    if attr_type not in SUPPORTED_TYPES:
+    if field_type not in SUPPORTED_TYPES:
         return (
-            f"Interface '{iface_name}', attribute '{name}': "
-            f"unsupported type '{attr_type}' (supported: "
+            f"Attribute '{attr_name}', field '{name}': "
+            f"unsupported type '{field_type}' (supported: "
             f"{', '.join(sorted(SUPPORTED_TYPES))})"
         )
 
     # size field
-    has_size = "size" in attr_data
-    size = attr_data.get("size")
+    has_size = "size" in fld_data
+    size = fld_data.get("size")
 
-    if attr_type == "bytes":
+    if field_type == "bytes":
         if not has_size:
             return (
-                f"Interface '{iface_name}', attribute '{name}': "
+                f"Attribute '{attr_name}', field '{name}': "
                 f"bytes type requires a 'size' field"
             )
         if not isinstance(size, int) or isinstance(size, bool):
             return (
-                f"Interface '{iface_name}', attribute '{name}': "
+                f"Attribute '{attr_name}', field '{name}': "
                 f"size must be an integer"
             )
         if size < 1 or size > MAX_BYTES_SIZE:
             return (
-                f"Interface '{iface_name}', attribute '{name}': "
+                f"Attribute '{attr_name}', field '{name}': "
                 f"bytes size must be in [1, {MAX_BYTES_SIZE}], got {size}"
             )
     else:
         # Non-bytes types: warn if size is present
         if has_size:
             print(
-                f"WARNING: Interface '{iface_name}', attribute '{name}': "
-                f"size field is ignored for type '{attr_type}'",
+                f"WARNING: Attribute '{attr_name}', field '{name}': "
+                f"size field is ignored for type '{field_type}'",
                 file=sys.stderr,
             )
 
     return None
 
 
-def _check_total_records(interfaces: List[Interface]) -> Optional[str]:
-    """Rule 12: sum of max_records across all interfaces must be ≤ 2^31."""
-    total = sum(iface.max_records for iface in interfaces)
+def _check_total_records(attributes: List[Attribute]) -> Optional[str]:
+    """Rule 12: sum of max_records across all attributes must be ≤ 2^31."""
+    total = sum(attr.max_records for attr in attributes)
     if total > 2_147_483_648:
         return (
             f"Total record count ({total}) exceeds maximum "
@@ -288,14 +288,14 @@ def _check_total_records(interfaces: List[Interface]) -> Optional[str]:
     return None
 
 
-def _check_total_shm_size(interfaces: List[Interface]) -> Optional[str]:
+def _check_total_shm_size(attributes: List[Attribute]) -> Optional[str]:
     """
     Check that total shared memory fits within 1 GiB.
 
     Uses the same layout rules as the C++ code generator:
-      ShmHeader (64 B) + InterfaceDesc array (128 B × N)
+      ShmHeader (64 B) + AttributeDesc array (128 B × N)
       + page alignment padding (up to 4096 B worst case)
-      + per-interface: record_size * max_records + InterfaceMeta (64 B)
+      + per-attribute: record_size * max_records + AttributeMeta (64 B)
 
     record_size = sizeof(RecordHeader) + sizeof(UserStruct)
                   rounded up to alignof(UserStruct)
@@ -304,18 +304,18 @@ def _check_total_shm_size(interfaces: List[Interface]) -> Optional[str]:
     with lpipe_gen.py (addresses review M3).
     """
     header_size = 64        # ShmHeader
-    desc_size = 128         # InterfaceDesc per interface
-    meta_size = 64          # InterfaceMeta per interface
+    desc_size = 128         # AttributeDesc per attribute
+    meta_size = 64          # AttributeMeta per attribute
     record_header_size = 16  # RecordHeader
     page_size = 4096        # Conservative page alignment padding
 
-    total = header_size + desc_size * len(interfaces) + page_size
+    total = header_size + desc_size * len(attributes) + page_size
 
-    for iface in interfaces:
-        struct_size, struct_align = compute_struct_layout(iface.attributes)
+    for attr in attributes:
+        struct_size, struct_align = compute_struct_layout(attr.fields)
         record_size = align_up(record_header_size + struct_size, struct_align)
-        iface_size = iface.max_records * record_size + meta_size
-        total += iface_size
+        attr_size = attr.max_records * record_size + meta_size
+        total += attr_size
 
     one_gib = 1024 * 1024 * 1024
     if total > one_gib:
@@ -369,56 +369,56 @@ def validate_config(json_path: str) -> Config:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
-    # 3. Interfaces array
-    err = _check_interfaces_array(data)
+    # 3. Attributes array
+    err = _check_attributes_array(data)
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
-    # 4. Interfaces
-    ifaces_data = data["interfaces"]
-    seen_iface_names: set = set()
-    interfaces: List[Interface] = []
+    # 4. Attributes
+    attrs_data = data["attributes"]
+    seen_attr_names: set = set()
+    attributes: List[Attribute] = []
 
-    for idx, iface_data in enumerate(ifaces_data):
-        err = _check_interface(iface_data, seen_iface_names)
+    for idx, attr_data in enumerate(attrs_data):
+        err = _check_attribute(attr_data, seen_attr_names)
         if err:
             print(f"ERROR: {err}", file=sys.stderr)
             sys.exit(1)
 
-        name = iface_data["name"]
-        max_rec = iface_data["max_records"]
-        attrs_data = iface_data["attributes"]
+        name = attr_data["name"]
+        max_rec = attr_data["max_records"]
+        fields_data = attr_data["fields"]
 
-        err = _check_attributes(attrs_data, name)
+        err = _check_fields(fields_data, name)
         if err:
             print(f"ERROR: {err}", file=sys.stderr)
             sys.exit(1)
 
-        attributes: List[Attribute] = []
-        for attr in attrs_data:
-            attr_name = attr["name"]
-            attr_type = attr["type"]
-            attr_size = attr.get("size", 0)
-            attributes.append(Attribute(name=attr_name, type=attr_type,
-                                       size=attr_size))
+        fields: List[Field] = []
+        for fld in fields_data:
+            field_name = fld["name"]
+            field_type = fld["type"]
+            field_size = fld.get("size", 0)
+            fields.append(Field(name=field_name, type=field_type,
+                                size=field_size))
 
-        interfaces.append(Interface(name=name, max_records=max_rec,
-                                    attributes=attributes))
+        attributes.append(Attribute(name=name, max_records=max_rec,
+                                    fields=fields))
 
     # 5. Total record count check (Rule 12: sum(max_records) ≤ 2^31)
-    err = _check_total_records(interfaces)
+    err = _check_total_records(attributes)
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
-    # 6. Total SHM size check (uses already-validated Interface objects)
-    err = _check_total_shm_size(interfaces)
+    # 6. Total SHM size check (uses already-validated Attribute objects)
+    err = _check_total_shm_size(attributes)
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)
 
-    return Config(version="1", name=data["name"], interfaces=interfaces)
+    return Config(version="1", name=data["name"], attributes=attributes)
 
 
 # ---------------------------------------------------------------------------

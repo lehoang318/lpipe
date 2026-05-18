@@ -1,4 +1,4 @@
-#include "lpipe/shm.hpp"
+#include "shm.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -12,6 +12,7 @@
 #include <cstdio>
 
 namespace lpipe {
+namespace internal {
 
 // ---------------------------------------------------------------
 // Constructor
@@ -41,7 +42,7 @@ ShmRegion::ShmRegion(const char* name, size_t size, Mode mode, bool* out_created
             created = true;
             // CreateOnly does NOT set should_unlink_: the segment persists after this
             // ShmRegion is destroyed. Cleanup is the responsibility of the
-            // process that uses CreateOrOpen (the actual shm owner).
+            // process that uses CreateOrOpen (the actual shm provider).
             should_unlink_ = false;
             break;
         }
@@ -282,4 +283,5 @@ ShmRegion::~ShmRegion() {
     release();
 }
 
+} // namespace internal
 } // namespace lpipe

@@ -1,7 +1,7 @@
 ---
 description: Create tests and perform testing.
 mode: subagent
-model: opencode-go/qwen3.6-plus
+model: opencode-go/qwen3.5-plus
 permission:
   read: allow
   glob: allow

@@ -1,7 +1,7 @@
 ---
 description: Review architecture artifacts and plans.
 mode: subagent
-model: opencode-go/glm-5.1
+model: opencode-go/MiniMax M2.7
 permission:
   read: allow
   glob: allow

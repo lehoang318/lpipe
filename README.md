@@ -1,23 +1,82 @@
-# lpipe — Local IPC Library (v2)
+# lpipe — Service-Oriented Shared-Memory IPC
+Zero-dependency, high-performance local IPC library for C++17 over POSIX shared memory.
+* Service-Oriented Architecture — services and attributes are defined via JSON; one Provider (writer) to many Consumers (readers) per service
+* JSON-driven code generation — define attributes in a JSON config, get type-safe typed Provider/Consumer C++ headers automatically
+* Lock-free SPSC per attribute — zero mutex contention, minimal memory footprint, deterministic latencies suitable for real-time loops
+* Automatic shared memory lifecycle — initialization (create/open/mmap) through de-initialization (unmap/unlink) managed by the library via RAII
+* Per-attribute crash recovery — Provider restart detected via `session_id`; consumers auto-reset counter tracking without data loss
+* Zero external dependencies — C++17 + POSIX only; no Boost, no protobuf, no Google Test
 
-A zero-dependency, high-performance local IPC library for C++17. A **service-oriented architecture** where exactly one process (**Owner**) writes structured data into named shared-memory interfaces. One or more **Reader** processes attach to the same shared-memory region and read the data — they cannot write. A Python code generator reads a JSON configuration and emits C++ headers that define the interface schemas — no manual boilerplate required.
+## Table of Contents
+* [How It Works](#how-it-works)
+* [JSON Configuration Reference](#json-configuration-reference)
+* [Workflow](#workflow)
+* [Build](#build)
+* [API Reference](#api-reference)
+  + [Public API (generated)](#public-api-generated)
+  + [Error Codes](#error-codes)
+* [Losing Ring Buffer Behavior](#losing-ring-buffer-behavior)
+* [Project Structure](#project-structure)
+* [License](#license)
 
-## Features
+## How It Works
 
-- **Service-oriented model** — One Owner process per config writes all interfaces; Readers read all interfaces. No per-interface mixed roles.
-- **Multi-config support** — A process can read from multiple configs (e.g., hvac + ego) simultaneously via multiple `Endpoint` instances.
-- **Lock-free SPSC ring buffer** with monotonic atomic indices (no `ready_flag`, no kernel transitions in the fast path)
-- **JSON-driven code generation** — define your interfaces once, generate type-safe C++ headers with `static_assert` size guards. Config-specific filenames (`lpipe_gen_<name>_all.hpp`) allow safe multi-config includes.
-- **Config-level `name` field** — the JSON `"name"` key becomes the shared memory segment name (e.g., `"hvac"` → `/lpipe_hvac`)
-- **Per-interface crash recovery** — after Owner restart, unread records are preserved and counter sequences resume via per-interface `session_id`
-- **Owner exclusivity** — config-level `fcntl(F_SETLK)` advisory lock prevents duplicate Owner processes (can be disabled with `LPIPE_NO_FCNTL_LOCK` on systems where fcntl on tmpfs is unreliable)
-- **Layout validation** — the Reader verifies shared-memory descriptors against compile-time definitions
-- **Compile-time size guards** — `static_assert` catches Python/C++ `sizeof` mismatches at build time
-- **Signal safety** — data structure operations are safe under signal delivery
-- **Zero external dependencies** — C++ standard library, POSIX, and Python stdlib only
-- **RAII cleanup** — `ShmRegion` stores the shm name and calls `shm_unlink` on destruction
+lpipe organizes IPC around **services**. Each service is defined by a JSON config file and corresponds to exactly one POSIX shared memory segment.
 
-## Supported Data Types
+```mermaid
+stateDiagram
+    direction LR
+
+    cfg: Service-A.json
+
+    p: [Process] Service A/Provider
+    c0: [Process] Service A/Consumer 0
+    c1: [Process] Service A/Consumer 1
+    shm: Shared Memory (/lpipe_<name>)
+
+    state shm {
+        direction TB
+        a0: Attribute 0 Buffer
+        a1: Attribute 1 Buffer
+        a2: ...
+    }
+
+    p --> a0
+    p --> a1
+    p --> a2
+    a0 --> c0
+    a1 --> c1
+```
+
+**Key properties:**
+- **One Provider per service** — Only one process can write to a service's shared memory segment at a time.
+- **Multiple Consumers** — Multiple processes can read from a service simultaneously. **Each attribute supports exactly one reader (SPSC).** Two processes must not read the same attribute concurrently. Each Consumer can read from different attributes.
+- **Multi-service Consumers** — A single process can consume from multiple services at once, using multiple `Consumer` instances.
+- **Provider never blocks** — The ring buffer operates in losing/drop-oldest mode; writes always succeed.
+
+## JSON Configuration Reference
+
+```json
+{
+  "version": "1",          // Required, must be "1"
+  "name": "service_name",  // Required, valid C identifier, 1-63 chars
+  "attributes": [           // Required, non-empty array (max 64)
+    {
+      "name": "attr_name",  // Required, valid C identifier, 1-63 chars, UNIQUE
+      "max_records": 64,    // Required, integer 1-65536
+      "fields": [           // Required, non-empty array
+        {
+          "name": "field",  // Required, valid C identifier, unique within attribute
+          "type": "uint8",  // Required: uint8 | uint32 | int32 (signed) | float32 | bytes
+          "size": 256       // Required for 'bytes' type, integer 1-65536
+        }
+      ]
+    }
+  ]
+}
+```
+
+* Attribute Data Types
 
 | JSON `type` | C++ Type    | `sizeof` |
 |-------------|-------------|----------|
@@ -27,224 +86,88 @@ A zero-dependency, high-performance local IPC library for C++17. A **service-ori
 | `float32`   | `float`     | 4        |
 | `bytes`     | `uint8_t[N]`| N (1–65536) |
 
-## Prerequisites
+> The `sizeof` column shows the user struct size. Total record size in shared memory includes a 16-byte `RecordHeader` and alignment padding. See `architecture.md` §4 for layout computation.
 
-- **GCC 13+** (or any C++17 compiler with lock-free `std::atomic`)
-- **CMake 3.25+**
-- **Python 3.10+**
-- **Linux** (POSIX shared memory; `fcntl` byte-range locking support varies by kernel — see Build Options)
+## Workflow
 
-## Quick Start
+1. **Define attributes** in a JSON config file
+2. **Generate headers** via CMake custom targets using `scripts/lpipe_gen.py`
+3. **Write application code** using the generated `Provider`/`Consumer` wrappers
 
-### 1. Define your interfaces (JSON)
+For full integration instructions — CMake setup and API usage patterns — see [INTEGRATION.md](INTEGRATION.md)
 
-Create `config/hvac.json`:
+Builtin examples: [examples/README.md](examples/README.md)
 
-```json
-{
-  "version": "1",
-  "name": "hvac",
-  "interfaces": [
-    {
-      "name": "temperature",
-      "max_records": 64,
-      "attributes": [
-        { "name": "value", "type": "float32" }
-      ]
-    },
-    {
-      "name": "humidity",
-      "max_records": 64,
-      "attributes": [
-        { "name": "value", "type": "float32" }
-      ]
-    }
-  ]
-}
-```
-
-The `"name"` field becomes the shared memory segment name `/lpipe_hvac`.
-
-### 2. Generate headers and build
+## Build
 
 ```bash
-mkdir build && cd build
-cmake ..       # Runs code generator for all configs (hvac + ego), then sets up build
-make           # Builds core library, tests, and all examples
+mkdir -p build && cd build && cmake .. && make -j$(nproc)
+cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake .. -DLPIPE_BUILD_BENCHMARKS=ON   # needs Google Benchmark
+cmake .. -DLPIPE_BUILD_TESTS=OFF       # skip test suite
+cmake .. -DLPIPE_BUILD_EXAMPLES=OFF    # skip examples
 ```
 
-The CMake build automatically runs `lpipe_gen.py` for each config file (`config/hvac.json`, `config/ego.json`) via the `generate_lpipe_hvac` and `generate_lpipe_ego` custom targets. You can also run the generator manually:
+### Build Options
 
-```bash
-# Generate hvac headers
-python3 scripts/lpipe_gen.py config/hvac.json generated/hvac/
-# Generate ego headers
-python3 scripts/lpipe_gen.py config/ego.json generated/ego/
-```
+| Option | Default | Description |
+|--------|---------|-------------|
+| `CMAKE_BUILD_TYPE` | (empty) | Set to `Release` for `-O3 -march=native` |
+| `LPIPE_BUILD_EXAMPLES` | `ON` | Build example applications (bcm, esp, ivi) |
+| `LPIPE_BUILD_TESTS` | `ON` | Build and enable test suite |
+| `LPIPE_BUILD_BENCHMARKS` | `OFF` | Build benchmarks (needs Google Benchmark) |
 
-Generated output per config:
-```
-generated/<name>/
-├── lpipe_gen_<iface>.hpp          # Per-interface struct definition
-├── lpipe_gen_<name>_layout.hpp    # InterfaceDef array, offsets, kShmName
-└── lpipe_gen_<name>_all.hpp       # Umbrella include
-```
-
-### 3. Clean up stale shared memory (if needed)
-
-```bash
-./build/tools/lpipe_cleanup
-# or manually:
-rm -f /dev/shm/lpipe_*
-```
-
-### 4. Run Owner and Reader
-
-```bash
-# Terminal 1 — Owner (bcm writes hvac data)
-./build/examples/bcm_example &
-
-# Terminal 2 — Owner (esp writes ego data)
-./build/examples/esp_example &
-
-# Terminal 3 — Reader (ivi reads hvac + ego data)
-./build/examples/ivi_example
-```
-
-Or run all three in a single terminal (see `examples/README.md` for details).
-
-## Usage Overview
-
-### Owner Process (writes all interfaces)
-
-```cpp
-#include "lpipe_gen_hvac_all.hpp"
-#include "lpipe/endpoint.hpp"
-
-int main() {
-    // Define interface defs (InterfaceDef, no per-interface role)
-    const lpipe::InterfaceDef defs[] = {
-        lpipe_gen_hvac::kInterfaceDef_temperature,
-        lpipe_gen_hvac::kInterfaceDef_humidity,
-        lpipe_gen_hvac::kInterfaceDef_air_quality,
-    };
-
-    // Create Owner endpoint (writes ALL interfaces, can also read for diagnostics)
-    lpipe::Endpoint ep(defs, 3, lpipe::Role::Owner,
-                        lpipe_gen_hvac::kShmName);
-
-    // Write data
-    lpipe_gen_hvac::temperature temp{};
-    temp.value = 22.5f;
-    lpipe::Error err = ep.write(0, temp);
-    if (err == lpipe::Error::BufferFull) {
-        // Handle backpressure — reader is too slow
-    }
-
-    // Owner can also read its own data (diagnostic use — only when no Reader
-    // is concurrently calling read() on the same interface)
-    lpipe_gen_hvac::temperature readback{};
-    err = ep.read(0, readback);
-    if (err == lpipe::Error::Ok) {
-        printf("Read back: %.1f\n", readback.value);
-    }
-
-    return 0;
-}
-```
-
-### Reader Process (reads all interfaces, cannot write)
-
-```cpp
-#include "lpipe_gen_hvac_all.hpp"
-#include "lpipe/endpoint.hpp"
-
-int main() {
-    const lpipe::InterfaceDef defs[] = {
-        lpipe_gen_hvac::kInterfaceDef_temperature,
-        lpipe_gen_hvac::kInterfaceDef_humidity,
-        lpipe_gen_hvac::kInterfaceDef_air_quality,
-    };
-
-    // Create Reader endpoint (reads ALL interfaces, cannot write)
-    lpipe::Endpoint ep(defs, 3, lpipe::Role::Reader,
-                        lpipe_gen_hvac::kShmName);
-
-    while (true) {
-        lpipe_gen_hvac::temperature temp{};
-        lpipe::Error err = ep.read(0, temp);
-        if (err == lpipe::Error::Ok) {
-            printf("Temperature: %.1f\n", temp.value);
-        }
-        // ... poll other interfaces
-    }
-}
-```
-
-### Multi-Config Reader (reading from multiple services)
-
-```cpp
-// Read from both hvac and ego configs — include both umbrellas
-#include "lpipe_gen_hvac_all.hpp"
-#include "lpipe_gen_ego_all.hpp"
-
-// hvac endpoint
-const lpipe::InterfaceDef hvac_defs[] = {
-    lpipe_gen_hvac::kInterfaceDef_temperature,
-    lpipe_gen_hvac::kInterfaceDef_humidity,
-    lpipe_gen_hvac::kInterfaceDef_air_quality,
-};
-lpipe::Endpoint hvac_ep(hvac_defs, 3, lpipe::Role::Reader,
-                         lpipe_gen_hvac::kShmName);
-
-// ego endpoint
-const lpipe::InterfaceDef ego_defs[] = {
-    lpipe_gen_ego::kInterfaceDef_wheel_speeds,
-    lpipe_gen_ego::kInterfaceDef_brake_states,
-};
-lpipe::Endpoint ego_ep(ego_defs, 2, lpipe::Role::Reader,
-                        lpipe_gen_ego::kShmName);
-```
-
-Filenames are config-specific (`lpipe_gen_hvac_all.hpp`, `lpipe_gen_ego_all.hpp`), so each `#pragma once` guards independently — no collision when including both.
+- Codegen (`scripts/lpipe_gen.py`) runs automatically via CMake custom targets
+  created by the `lpipe_generate_headers()` function (defined in top-level CMakeLists.txt)
+- Generated headers land at `build/generated/{hvac,ego}/` (gitignored)
+- `librt` linked conditionally on older glibc (`check_library_exists(rt shm_open)`)
+- fcntl advisory locks on `/dev/shm` (tmpfs) may be silently ignored on some kernels → compile with `-DLPIPE_NO_FCNTL_LOCK` if duplicate Providers can start
 
 ## API Reference
 
-### Role Enum
+### Public API (generated)
 
 ```cpp
-enum class Role : uint8_t {
-    Owner  = 0,   // Creates/owns the shm, writes ALL interfaces, can also read
-    Reader = 1,   // Opens existing shm, reads ALL interfaces (cannot write)
-};
-```
+// Generated per config: lpipe_gen_<name>_typed.hpp
+namespace lpipe_gen_<name> {
 
-### Endpoint
-
-```cpp
-class Endpoint {
+class Provider {
 public:
-    // Construct an endpoint with a single role for all interfaces.
-    // Takes InterfaceDef array directly (InterfaceConfig removed in v2).
-    Endpoint(const InterfaceDef* defs, uint32_t count,
-             Role role, const char* shm_name);
-    ~Endpoint();
+    // Default constructor — uses kServiceConfig from the generated layout header
+    Provider();
 
-    // Write a record. Only valid for Role::Owner.
-    // Returns Error::AccessDenied if role is Reader.
-    template<typename T> Error write(uint32_t index, const T& data);
+    // Non-owning reference (for tests/advanced use)
+    explicit Provider(lpipe::internal::Provider& provider);
 
-    // Read a record. Valid for both Owner and Reader.
-    // Owner-read is intended for diagnostic use when no Reader is actively
-    // consuming the same interface (SPSC invariant: only one consumer per interface).
-    template<typename T> Error read(uint32_t index, T& data,
-                                    uint64_t* out_timestamp_ns = nullptr,
-                                    uint8_t*  out_counter = nullptr);
-
-    Role     role() const noexcept;
-    uint32_t count() const noexcept;
-    const ShmHeader* header() const;
+    lpipe::Error write_ATTRNAME(const ATTRNAME& data);  // one per attribute
+    lpipe::Error write_ATTRNAME(ATTRNAME&& data);
+    lpipe::Error read_ATTRNAME(ATTRNAME& data, ...);
+    std::unique_ptr<ATTRNAME> read_ATTRNAME_ptr(
+        uint64_t* out_ts = nullptr, uint8_t* out_counter = nullptr);
+    std::unique_ptr<ATTRNAME> read_ATTRNAME_ptr(
+        lpipe::Error& out_err,                           // discriminated error
+        uint64_t* out_ts = nullptr, uint8_t* out_counter = nullptr);
+    // ... repeated for each attribute
 };
+
+class Consumer {
+public:
+    // Default constructor — uses kServiceConfig from the generated layout header
+    Consumer();
+
+    // Non-owning reference (for tests/advanced use)
+    explicit Consumer(lpipe::internal::Consumer& consumer);
+
+    lpipe::Error read_ATTRNAME(ATTRNAME& data, ...);
+    std::unique_ptr<ATTRNAME> read_ATTRNAME_ptr(
+        uint64_t* out_ts = nullptr, uint8_t* out_counter = nullptr);
+    std::unique_ptr<ATTRNAME> read_ATTRNAME_ptr(
+        lpipe::Error& out_err,                           // discriminated error
+        uint64_t* out_ts = nullptr, uint8_t* out_counter = nullptr);
+    // ... repeated for each attribute
+};
+
+} // namespace lpipe_gen_<name>
 ```
 
 ### Error Codes
@@ -252,114 +175,87 @@ public:
 | Code | Value | Description |
 |------|-------|-------------|
 | `Ok` | 0 | Success |
-| `BufferFull` | -1 | No free slots for writing (reader too slow, buffer wrapped) |
+| `BufferFull` | -1 | Reserved; never returned in losing mode |
 | `BufferEmpty` | -2 | No data available for reading |
-| `CounterMismatch` | -4 | Record counter mismatch (Owner restart or buffer wrap — re-sync expected_counter) |
+| `CounterMismatch` | -4 | Counter mismatch (auto-recovered by catch-up; only returned for genuine corruption) |
 | `ShmCreateFailed` | -10 | Failed to create shared memory |
 | `ShmOpenFailed` | -11 | Failed to open shared memory |
 | `ShmTruncFailed` | -12 | Failed to set shared memory size |
 | `ShmMapFailed` | -13 | Failed to mmap shared memory |
-| `ShmLockFailed` | -14 | fcntl lock acquisition failed (another Owner for this config) |
-| `InvalidArg` | -20 | Invalid argument |
+| `ShmLockFailed` | -14 | fcntl lock failed (another Provider exists) |
+| `InvalidArg` | -20 | Invalid argument (e.g., unknown attribute name) |
 | `InvalidLayout` | -21 | Invalid shared memory layout |
-| `LayoutMismatch` | -22 | InterfaceDesc mismatch between endpoints |
-| `AccessDenied` | -30 | Reader attempted to write |
+| `LayoutMismatch` | -22 | AttributeDesc mismatch between endpoints |
+| `AccessDenied` | -30 | Consumer attempted to write |
+
+## Losing Ring Buffer Behavior
+
+In losing/drop-oldest (overwrite-on-full) mode:
+- **Provider** always writes — no `BufferFull` return. `try_push()` skips the free-space check entirely. If the buffer is logically full (`write_index - read_index >= max_records`), the oldest unread record slot is overwritten.
+- **Consumer** detects when it fell behind (`write_index − read_index > max_records`) inside `try_pop()`. It catches up by jumping `read_index` to `write_index - max_records` and re-synchronizing `expected_counter` from the catch-up slot's `record_counter`. After catch-up, `CounterMismatch` is NOT returned — the record is consumed normally with `Error::Ok`. `CounterMismatch` is only returned for genuine corruption (not during catch-up).
+
+The catch-up logic is fully contained within `lpipe::internal::TypedCircularBuffer<T>::try_pop()` — no extra flags in `AttributeState`.
 
 ## Project Structure
 
 ```
 lpipe/
-├── CMakeLists.txt                    # Top-level CMake
-├── LICENSE                           # MIT
-├── README.md
-├── architecture.md                   # Detailed architecture design
-├── implementation-plan.md            # High-level implementation roadmap
-├── iteration-1.md .. iteration-5.md  # Per-iteration detailed plans
-│
-├── config/
-│   ├── hvac.json                     # HVAC config (owned by bcm)
-│   └── ego.json                      # EGO config (owned by esp)
-│
-├── include/lpipe/
-│   ├── common.hpp                    # ShmHeader, InterfaceDesc, RecordHeader, InterfaceMeta, InterfaceDef, Role enum
-│   ├── error.hpp                     # Error enum
-│   ├── circular_buffer.hpp           # TypedCircularBuffer<T> (header-only)
-│   ├── shm.hpp                       # ShmRegion RAII class
-│   └── endpoint.hpp                  # Endpoint class (single Role per config)
-│
-├── src/
-│   ├── CMakeLists.txt
-│   ├── shm.cpp
-│   └── endpoint.cpp
-│
-├── scripts/
-│   ├── schema.py                     # JSON validation (validates "name" field)
-│   ├── lpipe_gen.py                  # Code generator (emits kShmName, config-specific filenames)
-│   └── test_validation.py            # Validation tests
-│
-├── templates/
-│   ├── interface_hpp.tmpl            # Per-interface header template
-│   ├── layout_hpp.tmpl               # Layout header template (includes kShmName)
-│   └── all_hpp.tmpl                  # Umbrella include template (config-specific filename)
-│
-├── tests/
-│   ├── CMakeLists.txt
-│   ├── test_shm.cpp
-│   ├── test_circular_buffer.cpp
-│   ├── test_generated.cpp
-│   └── test_integration.cpp
+├── CMakeLists.txt
+├── README.md                    # This file
+├── architecture.md              # CMake build system architecture
+├── architecture-app.md          # Application-level architecture design
+├── implementation-plan.md       # CMake refactoring plan
+├── iteration-1.md               # Iteration details
+├── iteration-2.md
+├── iteration-3.md
 │
 ├── examples/
-│   ├── CMakeLists.txt
-│   ├── README.md
-│   ├── bcm_example.cpp               # Owner of hvac config
-│   ├── esp_example.cpp               # Owner of ego config
-│   └── ivi_example.cpp               # Reader of both hvac and ego
+│   ├── config/
+│   │   ├── hvac.json            # HVAC service config
+│   │   └── ego.json             # EGO service config
+│   ├── bcm_example.cpp          # Provider of hvac config
+│   ├── esp_example.cpp          # Provider of ego config
+│   └── ivi_example.cpp          # Consumer of both hvac and ego
+│
+├── include/lpipe/
+│   ├── common.hpp               # AttributeDef, ServiceConfig, lock-free assertions
+│   ├── error.hpp                # Error enum
+│   └── internal.hpp             # Single re-export header for all lpipe::internal symbols
+│
+├── src/
+│   ├── internal_types.hpp       # ShmHeader, AttributeDesc, RecordHeader, AttributeMeta, LPIPE_VERSION
+│   ├── circular_buffer.hpp      # lpipe::internal::TypedCircularBuffer<T>
+│   ├── shm.hpp                  # lpipe::internal::ShmRegion RAII class
+│   ├── endpoint.hpp             # lpipe::internal::Endpoint class (header-only templates)
+│   ├── provider.hpp             # lpipe::internal::Provider
+│   ├── consumer.hpp             # lpipe::internal::Consumer
+│   ├── shm.cpp
+│   └── endpoint.cpp             # Endpoint constructor, layout, name-to-index map
+│
+├── scripts/
+│   ├── schema.py                # JSON validation
+│   ├── lpipe_gen.py             # Code generator
+│   └── test_validation.py       # Validation tests
+│
+├── templates/
+│   ├── attribute_hpp.tmpl       # Per-attribute struct template
+│   ├── layout_hpp.tmpl          # Layout/offsets template
+│   ├── all_hpp.tmpl             # Umbrella include template
+│   └── typed_hpp.tmpl           # Generated Provider/Consumer wrapper template
+│
+├── tests/
+│   ├── test_shm.cpp             # ShmRegion tests (9 tests)
+│   ├── test_circular_buffer.cpp # Ring buffer tests (18 tests)
+│   ├── test_generated.cpp       # Generated code + wrapper tests (28 tests)
+│   └── test_integration.cpp     # End-to-end integration tests (30 tests)
 │
 ├── benchmarks/
-│   ├── CMakeLists.txt
 │   ├── bench_latency.cpp
 │   └── bench_throughput.cpp
 │
 └── tools/
-    └── lpipe_cleanup.cpp             # Stale shm cleanup utility
+    └── lpipe_cleanup.cpp        # Stale shm cleanup utility
 ```
-
-## JSON Configuration Reference
-
-```json
-{
-  "version": "1",          // Required, must be "1"
-  "name": "service_name",  // Required, valid C identifier, 1-63 chars
-  "interfaces": [           // Required, non-empty array (max 64)
-    {
-      "name": "iface_name", // Required, valid C identifier, 1-63 chars, unique
-      "max_records": 64,    // Required, integer 1-65536
-      "attributes": [       // Required, non-empty array
-        {
-          "name": "field",  // Required, valid C identifier, unique within interface
-          "type": "uint8",  // Required: uint8 | uint32 | int32 (signed) | float32 (IEEE 754 single) | bytes
-          "size": 256       // Required for 'bytes' type, integer 1-65536
-        }
-      ]
-    }
-  ]
-}
-```
-
-## Build Options
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `CMAKE_BUILD_TYPE` | (empty) | Set to `Release` for optimized builds (`-O3 -march=native`) |
-| `LPIPE_BUILD_BENCHMARKS` | `OFF` | Set to `ON` to build benchmark executables |
-| `LPIPE_NO_FCNTL_LOCK` | (not set) | Skip fcntl lock check. Use in single-process testing or on systems where fcntl on `/dev/shm` (tmpfs) is unreliable. |
-
-### fcntl Lock Limitation
-
-On Linux, `fcntl()` advisory locks on `/dev/shm` files (backed by `tmpfs`) may be silently ignored on some kernel versions or configurations. If you observe duplicate Owner processes starting without `ShmLockFailed`, define `LPIPE_NO_FCNTL_LOCK` and rely on operational discipline (only one Owner per config). The `owner_pid` field in `ShmHeader` provides an additional advisory check.
-
-**Known safe environments**: Linux 5.4+ with default `tmpfs` configuration.
 
 ## License
 

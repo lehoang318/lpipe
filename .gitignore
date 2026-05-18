@@ -1,7 +1,9 @@
 # --- Build artifacts ---
 build/
 cmake-build-*/
+history/
 out/
+reviews/
 tmp/
 
 # --- C/C++ object & library files ---

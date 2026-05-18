@@ -1,5 +1,5 @@
 #include "lpipe_gen_ego_all.hpp"
-#include "lpipe/endpoint.hpp"
+#include "lpipe_gen_ego_typed.hpp"
 #include "lpipe/error.hpp"
 
 #include <cstdio>
@@ -15,13 +15,8 @@ int main() {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    const lpipe::InterfaceDef defs[] = {
-        lpipe_gen_ego::kInterfaceDef_wheel_speeds,
-        lpipe_gen_ego::kInterfaceDef_brake_states,
-    };
-
     try {
-        lpipe::Endpoint ep(defs, 2, lpipe::Role::Owner, lpipe_gen_ego::kShmName);
+        lpipe_gen_ego::Provider provider;
 
         int tick = 0;
         while (g_running) {
@@ -32,10 +27,7 @@ int main() {
             ws.fr = base + 0.1f;
             ws.rl = base - 0.1f;
             ws.rr = base - 0.2f;
-            lpipe::Error err = ep.write(0, ws);
-            if (err == lpipe::Error::BufferFull) {
-                fprintf(stderr, "ESP: wheel_speeds buffer full, dropping data\n");
-            }
+            provider.write_wheel_speeds(ws);
 
             // brake_states: alternating pattern
             lpipe_gen_ego::brake_states bs{};
@@ -43,10 +35,7 @@ int main() {
             bs.fr = static_cast<uint8_t>((tick / 10 + 1) % 2);
             bs.rl = static_cast<uint8_t>((tick / 10) % 2);
             bs.rr = static_cast<uint8_t>((tick / 10 + 1) % 2);
-            err = ep.write(1, bs);
-            if (err == lpipe::Error::BufferFull) {
-                fprintf(stderr, "ESP: brake_states buffer full, dropping data\n");
-            }
+            provider.write_brake_states(bs);
 
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             tick++;

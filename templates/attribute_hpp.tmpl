@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <type_traits>
 #include "lpipe/common.hpp"
-#include "lpipe/circular_buffer.hpp"
+#include "lpipe/internal.hpp"
 
 namespace ${namespace} {
 
@@ -19,13 +19,13 @@ static_assert(sizeof(${struct_name}) == ${python_size},
     "sizeof(${struct_name}) mismatch between Python generator and C++ compiler. "
     "Rebuild generated headers.");
 
-constexpr lpipe::InterfaceDef kInterfaceDef_${iface_name} = {
-    "${iface_name}",
+constexpr lpipe::AttributeDef kAttributeDef_${attr_name} = {
+    "${attr_name}",
     ${max_records},
     ${python_record_size},   // aligned: align_up(sizeof(RecordHeader)+sizeof(T), alignof(T))
     static_cast<uint32_t>(alignof(${struct_name}))
 };
 
-using ${iface_name}_Buffer = lpipe::TypedCircularBuffer<${struct_name}>;
+using ${attr_name}_Buffer = lpipe::internal::TypedCircularBuffer<${struct_name}>;
 
 } // namespace ${namespace}

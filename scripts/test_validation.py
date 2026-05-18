@@ -4,6 +4,7 @@ Comprehensive test suite for lpipe JSON config validation.
 
 Tests both positive (valid) and negative (invalid) configurations.
 Uses only Python standard library (unittest + json + tempfile).
+All configs use the 'attributes' + 'fields' schema format.
 """
 
 import json
@@ -45,17 +46,17 @@ def _del_tmp(path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Shared valid base config
+# Shared valid base config (uses 'attributes' + 'fields' format)
 # ---------------------------------------------------------------------------
 
 _VALID_CONFIG = {
     "version": "1",
     "name": "test_cfg",
-    "interfaces": [
+    "attributes": [
         {
             "name": "vehicle_state",
             "max_records": 64,
-            "attributes": [
+            "fields": [
                 {"name": "speed_mps", "type": "float32"},
                 {"name": "gear", "type": "uint8"},
                 {"name": "rpm", "type": "uint32"},
@@ -65,7 +66,7 @@ _VALID_CONFIG = {
         {
             "name": "diagnostics",
             "max_records": 128,
-            "attributes": [
+            "fields": [
                 {"name": "error_code", "type": "uint32"},
                 {"name": "severity", "type": "uint8"},
                 {"name": "message", "type": "bytes", "size": 512},
@@ -97,11 +98,11 @@ class TestValidationPositive(unittest.TestCase):
         data = {
             "version": "1",
             "name": "hvac_system",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "sensor",
                     "max_records": 10,
-                    "attributes": [{"name": "val", "type": "uint8"}],
+                    "fields": [{"name": "val", "type": "uint8"}],
                 }
             ],
         }
@@ -117,11 +118,11 @@ class TestValidationPositive(unittest.TestCase):
         data = {
             "version": "1",
             "name": "Hvac",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "sensor",
                     "max_records": 10,
-                    "attributes": [{"name": "val", "type": "uint8"}],
+                    "fields": [{"name": "val", "type": "uint8"}],
                 }
             ],
         }
@@ -138,11 +139,11 @@ class TestValidationPositive(unittest.TestCase):
         data = {
             "version": "1",
             "name": name,
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "sensor",
                     "max_records": 10,
-                    "attributes": [{"name": "val", "type": "uint8"}],
+                    "fields": [{"name": "val", "type": "uint8"}],
                 }
             ],
         }
@@ -160,25 +161,25 @@ class TestValidationPositive(unittest.TestCase):
             self.assertIsInstance(cfg, schema.Config)
             self.assertEqual(cfg.version, "1")
             self.assertEqual(cfg.name, "test_cfg")
-            self.assertEqual(len(cfg.interfaces), 2)
+            self.assertEqual(len(cfg.attributes), 2)
 
             # vehicle_state
-            vs = cfg.interfaces[0]
+            vs = cfg.attributes[0]
             self.assertEqual(vs.name, "vehicle_state")
             self.assertEqual(vs.max_records, 64)
-            self.assertEqual(len(vs.attributes), 4)
-            self.assertEqual(vs.attributes[0].name, "speed_mps")
-            self.assertEqual(vs.attributes[0].type, "float32")
-            self.assertEqual(vs.attributes[0].size, 0)
+            self.assertEqual(len(vs.fields), 4)
+            self.assertEqual(vs.fields[0].name, "speed_mps")
+            self.assertEqual(vs.fields[0].type, "float32")
+            self.assertEqual(vs.fields[0].size, 0)
 
             # diagnostics
-            diag = cfg.interfaces[1]
+            diag = cfg.attributes[1]
             self.assertEqual(diag.name, "diagnostics")
             self.assertEqual(diag.max_records, 128)
-            self.assertEqual(len(diag.attributes), 3)
-            self.assertEqual(diag.attributes[2].name, "message")
-            self.assertEqual(diag.attributes[2].type, "bytes")
-            self.assertEqual(diag.attributes[2].size, 512)
+            self.assertEqual(len(diag.fields), 3)
+            self.assertEqual(diag.fields[2].name, "message")
+            self.assertEqual(diag.fields[2].type, "bytes")
+            self.assertEqual(diag.fields[2].size, 512)
         finally:
             _del_tmp(path)
 
@@ -203,27 +204,27 @@ class TestValidationNegative(unittest.TestCase):
         finally:
             _del_tmp(path)
 
-    # ----- 1. Empty interfaces array -----
-
-    def test_empty_interfaces(self) -> None:
-        data = {"version": "1", "name": "test_cfg", "interfaces": []}
-        self._assert_fails(data, "non-empty array")
-
-    # ----- 2. Empty attributes list -----
+    # ----- 1. Empty attributes array -----
 
     def test_empty_attributes(self) -> None:
+        data = {"version": "1", "name": "test_cfg", "attributes": []}
+        self._assert_fails(data, "non-empty array")
+
+    # ----- 2. Empty fields list -----
+
+    def test_attribute_empty_fields(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [],
+                    "fields": [],
                 }
             ],
         }
-        self._assert_fails(data, "empty attribute list")
+        self._assert_fails(data, "empty field list")
 
     # ----- 3. Unsupported type -----
 
@@ -231,11 +232,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [
                         {"name": "val", "type": "float64"},
                     ],
                 }
@@ -249,11 +250,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 0,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -265,11 +266,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": -1,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -281,11 +282,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 999999,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -297,11 +298,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "data", "type": "bytes"}],
+                    "fields": [{"name": "data", "type": "bytes"}],
                 }
             ],
         }
@@ -313,11 +314,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [
                         {"name": "data", "type": "bytes", "size": 0}
                     ],
                 }
@@ -331,11 +332,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [
                         {"name": "data", "type": "bytes", "size": 100000}
                     ],
                 }
@@ -351,11 +352,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [
                         {"name": "x", "type": "uint32", "size": 4}
                     ],
                 }
@@ -372,45 +373,45 @@ class TestValidationNegative(unittest.TestCase):
         finally:
             _del_tmp(path)
 
-    # ----- 11. Duplicate interface names -----
-
-    def test_duplicate_interface_names(self) -> None:
-        data = {
-            "version": "1",
-            "name": "test_cfg",
-            "interfaces": [
-                {
-                    "name": "iface1",
-                    "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
-                },
-                {
-                    "name": "iface1",
-                    "max_records": 20,
-                    "attributes": [{"name": "y", "type": "uint32"}],
-                },
-            ],
-        }
-        self._assert_fails(data, "Duplicate interface name")
-
-    # ----- 12. Duplicate attribute names within same interface -----
+    # ----- 11. Duplicate attribute names -----
 
     def test_duplicate_attribute_names(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [{"name": "x", "type": "uint8"}],
+                },
+                {
+                    "name": "attr1",
+                    "max_records": 20,
+                    "fields": [{"name": "y", "type": "uint32"}],
+                },
+            ],
+        }
+        self._assert_fails(data, "Duplicate attribute name")
+
+    # ----- 12. Duplicate field names within same attribute -----
+
+    def test_duplicate_field_names(self) -> None:
+        data = {
+            "version": "1",
+            "name": "test_cfg",
+            "attributes": [
+                {
+                    "name": "attr1",
+                    "max_records": 10,
+                    "fields": [
                         {"name": "x", "type": "uint8"},
                         {"name": "x", "type": "uint32"},
                     ],
                 }
             ],
         }
-        self._assert_fails(data, "duplicate attribute name")
+        self._assert_fails(data, "duplicate field name")
 
     # ----- 13. Invalid attribute name (starts with digit) -----
 
@@ -418,11 +419,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "1bad",
                     "max_records": 10,
-                    "attributes": [{"name": "1bad", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -434,28 +435,28 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "bad-name!",
                     "max_records": 10,
-                    "attributes": [{"name": "bad-name!", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
         self._assert_fails(data, "not a valid C identifier")
 
-    # ----- 15. Interface name too long (>= 64 chars) -----
+    # ----- 15. Attribute name too long (>= 64 chars) -----
 
-    def test_interface_name_too_long(self) -> None:
+    def test_attribute_name_too_long(self) -> None:
         name = "a" * 64  # 64 chars — exceeds max of 63
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": name,
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -467,27 +468,27 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"type": "uint8"}],  # no "name"
+                    "fields": [{"type": "uint8"}],  # no "name"
                 }
             ],
         }
-        self._assert_fails(data, "attribute name")
+        self._assert_fails(data, "field name")
 
     # ----- 17. Missing required fields (no type) -----
 
-    def test_missing_attribute_type(self) -> None:
+    def test_missing_field_type(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x"}],  # no "type"
+                    "fields": [{"name": "x"}],  # no "type"
                 }
             ],
         }
@@ -499,37 +500,38 @@ class TestValidationNegative(unittest.TestCase):
         data = ["not", "an", "object"]
         self._assert_fails(data, "Config must be a JSON object")
 
-    # ----- 19. Invalid interface name (starts with digit) -----
+    # ----- 19. Invalid attribute name (starts with digit) -----
+    # (Renamed from test_invalid_interface_name_digit)
 
-    def test_invalid_interface_name_digit(self) -> None:
+    def test_invalid_interface_name_digit_in_attr(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "1interface",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
         self._assert_fails(data, "not a valid C identifier")
 
-    # ----- 20. Empty interface name -----
+    # ----- 20. Empty attribute name -----
 
-    def test_empty_interface_name(self) -> None:
+    def test_empty_attribute_name(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
-        self._assert_fails(data, "Interface name")
+        self._assert_fails(data, "Attribute name")
 
     # ----- 21. Float max_records -----
 
@@ -537,11 +539,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 64.0,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -553,11 +555,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": True,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -569,11 +571,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [
+                    "fields": [
                         {"name": "buf", "type": "bytes", "size": -1}
                     ],
                 }
@@ -581,17 +583,17 @@ class TestValidationNegative(unittest.TestCase):
         }
         self._assert_fails(data, "size must be in")
 
-    # ----- 24. Too many interfaces (> 64) -----
+    # ----- 24. Too many attributes (> 64) -----
 
-    def test_too_many_interfaces(self) -> None:
+    def test_too_many_attributes(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": f"iface{i}",
+                    "name": f"attr{i}",
                     "max_records": 1,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
                 for i in range(65)
             ],
@@ -603,11 +605,11 @@ class TestValidationNegative(unittest.TestCase):
     def test_missing_version(self) -> None:
         data = {
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -618,11 +620,11 @@ class TestValidationNegative(unittest.TestCase):
     def test_missing_name(self) -> None:
         data = {
             "version": "1",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -632,11 +634,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -646,11 +648,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "a" * 64,
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -660,11 +662,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "1bad",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -675,11 +677,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": 123,
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -690,11 +692,11 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": None,
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -704,28 +706,44 @@ class TestValidationNegative(unittest.TestCase):
         data = {
             "version": "1",
             "name": "bad-name!",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "iface1",
+                    "name": "attr1",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
         self._assert_fails(data, "not a valid C identifier")
 
-    # ----- 27. Total SHM size exceeds 1 GiB -----
+    # ----- 27. Missing fields key -----
 
-    def test_total_shm_exceeds_1gib(self) -> None:
-        # Single interface with max-size bytes attribute and many records
+    def test_missing_fields_key(self) -> None:
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": "big_iface",
+                    "name": "attr1",
+                    "max_records": 10,
+                    # no "fields" key
+                }
+            ],
+        }
+        self._assert_fails(data, "fields must be an array")
+
+    # ----- 28. Total SHM size exceeds 1 GiB -----
+
+    def test_total_shm_exceeds_1gib(self) -> None:
+        # Single attribute with max-size bytes field and many records
+        data = {
+            "version": "1",
+            "name": "test_cfg",
+            "attributes": [
+                {
+                    "name": "big_attr",
                     "max_records": 16384,
-                    "attributes": [
+                    "fields": [
                         {"name": "payload", "type": "bytes", "size": 65536},
                     ],
                 }
@@ -763,16 +781,16 @@ class TestValidationEdgeCase(unittest.TestCase):
         finally:
             _del_tmp(tmp.name)
 
-    def test_python_keyword_interface_name(self) -> None:
+    def test_python_keyword_attribute_name(self) -> None:
         """Python keywords are valid C identifiers, so they must be accepted."""
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
                     "name": "class",
                     "max_records": 10,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
             ],
         }
@@ -780,7 +798,7 @@ class TestValidationEdgeCase(unittest.TestCase):
         try:
             cfg = schema.validate_config(path)
             self.assertIsInstance(cfg, schema.Config)
-            self.assertEqual(cfg.interfaces[0].name, "class")
+            self.assertEqual(cfg.attributes[0].name, "class")
         finally:
             _del_tmp(path)
 
@@ -789,11 +807,11 @@ class TestValidationEdgeCase(unittest.TestCase):
         data = {
             "version": "1",
             "name": "test_cfg",
-            "interfaces": [
+            "attributes": [
                 {
-                    "name": f"iface{i}",
+                    "name": f"attr{i}",
                     "max_records": 65536,
-                    "attributes": [{"name": "x", "type": "uint8"}],
+                    "fields": [{"name": "x", "type": "uint8"}],
                 }
                 for i in range(64)
             ],
@@ -802,7 +820,7 @@ class TestValidationEdgeCase(unittest.TestCase):
         try:
             cfg = schema.validate_config(path)
             self.assertIsInstance(cfg, schema.Config)
-            self.assertEqual(len(cfg.interfaces), 64)
+            self.assertEqual(len(cfg.attributes), 64)
         finally:
             _del_tmp(path)
 

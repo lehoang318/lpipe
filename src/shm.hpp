@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 namespace lpipe {
+namespace internal {
 
 class ShmRegion {
 public:
@@ -40,7 +41,7 @@ public:
     bool        will_unlink() const noexcept { return should_unlink_; }
 
     // Acquire a byte-range write-lock on a specific portion of the shm fd.
-    // Used for per-interface sender exclusivity.
+    // Used for per-attribute provider exclusivity.
     // Returns true on success, false if lock is already held by another process.
     bool acquire_byte_range_lock(off_t offset, off_t length);
 
@@ -54,4 +55,5 @@ private:
     char   name_[256];               // stored for destructor shm_unlink (NAME_MAX=255 + null)
 };
 
+} // namespace internal
 } // namespace lpipe

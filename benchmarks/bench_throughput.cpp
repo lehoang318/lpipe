@@ -1,21 +1,18 @@
 // ==========================================================================
 // bench_throughput.cpp — Two-process throughput benchmark
 //
-// Uses fork() and the Endpoint API with the Owner/Reader model.
+// Uses fork() and the Provider/Consumer classes.
 // Two processes communicate bidirectionally using TWO shm segments:
-//   Process A: Owner of shm_a, Reader of shm_b
-//   Process B: Reader of shm_a, Owner of shm_b
+//   Process A: Provider of shm_a, Consumer of shm_b
+//   Process B: Consumer of shm_a, Provider of shm_b
 //
-// Both write simultaneously on their respective Owner interfaces.
+// Both write simultaneously on their respective Provider attributes.
 // Measures records/second over a 5-second window.
 //
 // Tests multiple buffer sizes: 64, 256, 1024, 4096 slots.
 // ==========================================================================
 
-#include "lpipe/endpoint.hpp"
-#include "lpipe/common.hpp"
-#include "lpipe/error.hpp"
-#include "lpipe/shm.hpp"
+#include "lpipe/internal.hpp"
 
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -89,13 +86,13 @@ static void bench_throughput(const BenchConfig& cfg, int /*config_idx*/,
     const char* shm_name_b = unique_name();
     uint32_t mr = cfg.max_records;
 
-    lpipe::InterfaceDef def = {
+    lpipe::AttributeDef def = {
         "data",
         mr,
-        static_cast<uint32_t>(sizeof(lpipe::RecordHeader) + sizeof(Payload)),
+        static_cast<uint32_t>(sizeof(lpipe::internal::RecordHeader) + sizeof(Payload)),
         static_cast<uint32_t>(alignof(Payload))
     };
-    // Only 1 interface per config (simplification for the benchmark)
+    // Only 1 attribute per config (simplification for the benchmark)
     constexpr uint32_t kNumIfaces = 1;
 
     // Fork
@@ -106,25 +103,25 @@ static void bench_throughput(const BenchConfig& cfg, int /*config_idx*/,
     }
 
     if (pid == 0) {
-        // ---- CHILD: Reader of shm_a, Owner of shm_b ----
-        lpipe::Endpoint ep_reader(&def, kNumIfaces, lpipe::Role::Reader, shm_name_a);
-        lpipe::Endpoint ep_owner(&def, kNumIfaces, lpipe::Role::Owner, shm_name_b);
+        // ---- CHILD: Consumer of shm_a, Provider of shm_b ----
+        lpipe::internal::Consumer ep_consumer(&def, kNumIfaces, shm_name_a);
+        lpipe::internal::Provider ep_provider(&def, kNumIfaces, shm_name_b);
         Payload p{};
         std::memset(&p, 0, sizeof(p));
 
-        // Write as fast as possible on shm_b (Owner), read as fast as possible on shm_a (Reader)
+        // Write as fast as possible on shm_b (Provider), read as fast as possible on shm_a (Consumer)
         uint64_t seq = 0;
         while (!shared->done.load(std::memory_order_relaxed)) {
             // Write on shm_b
             p.seq = seq++;
-            lpipe::Error err = ep_owner.write(0, p);
+            lpipe::Error err = ep_provider.write(0, p);
             if (err == lpipe::Error::Ok) {
                 shared->child_writes.fetch_add(1, std::memory_order_relaxed);
             }
 
             // Read on shm_a
             Payload r{};
-            err = ep_reader.read(0, r);
+            err = ep_consumer.read(0, r);
             if (err == lpipe::Error::Ok) {
                 shared->child_reads.fetch_add(1, std::memory_order_relaxed);
             }
@@ -133,9 +130,9 @@ static void bench_throughput(const BenchConfig& cfg, int /*config_idx*/,
         _exit(0);
     }
 
-    // ---- PARENT: Owner of shm_a, Reader of shm_b ----
-    lpipe::Endpoint ep_owner(&def, kNumIfaces, lpipe::Role::Owner, shm_name_a);
-    lpipe::Endpoint ep_reader(&def, kNumIfaces, lpipe::Role::Reader, shm_name_b);
+    // ---- PARENT: Provider of shm_a, Consumer of shm_b ----
+    lpipe::internal::Provider ep_provider(&def, kNumIfaces, shm_name_a);
+    lpipe::internal::Consumer ep_consumer(&def, kNumIfaces, shm_name_b);
 
     {
         Payload p{};
@@ -148,7 +145,7 @@ static void bench_throughput(const BenchConfig& cfg, int /*config_idx*/,
         shared->child_reads.store(0, std::memory_order_relaxed);
         shared->done.store(false, std::memory_order_relaxed);
 
-        // Write as fast as possible on shm_a (Owner), read as fast as possible on shm_b (Reader)
+        // Write as fast as possible on shm_a (Provider), read as fast as possible on shm_b (Consumer)
         auto start = std::chrono::steady_clock::now();
         auto deadline = start + kBenchDuration;
         uint64_t seq = 0;
@@ -156,14 +153,14 @@ static void bench_throughput(const BenchConfig& cfg, int /*config_idx*/,
         while (std::chrono::steady_clock::now() < deadline) {
             // Write on shm_a
             p.seq = seq++;
-            lpipe::Error err = ep_owner.write(0, p);
+            lpipe::Error err = ep_provider.write(0, p);
             if (err == lpipe::Error::Ok) {
                 shared->parent_writes.fetch_add(1, std::memory_order_relaxed);
             }
 
             // Read on shm_b
             Payload r{};
-            err = ep_reader.read(0, r);
+            err = ep_consumer.read(0, r);
             if (err == lpipe::Error::Ok) {
                 shared->parent_reads.fetch_add(1, std::memory_order_relaxed);
             }
